@@ -1,0 +1,1 @@
+# pragma.component-editor
