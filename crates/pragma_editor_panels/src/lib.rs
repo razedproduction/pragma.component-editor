@@ -1,47 +1,111 @@
-//! The pragma editor's panels, built with the pragma UI's immediate facade (engine DECISIONS #4).
+//! The pragma editor's panels, built with the pragma UI's immediate facade and its tool widgets
+//! (UI slice U5, engine DECISIONS #4).
 //!
 //! Each panel is a function of an `Im` scope and a [`PanelCx`]: it reads the editor's model and
-//! the world, and queues [`EditorRequest`]s; it never changes the world (DECISIONS.md #4). The
-//! [`dock`] function lays the panels out in the default docked layout.
+//! the world, and queues [`EditorRequest`]s; it never changes the world (DECISIONS.md #4). [`dock`]
+//! lays them out in docks (splits and tabs the user can rearrange) under a menu bar.
 //!
-//! | Panel | Function | Requests |
+//! | Panel | Widget | Requests |
 //! |---|---|---|
-//! | hierarchy | [`hierarchy`] | select (replace, add, toggle) |
-//! | inspector | [`inspector`] | set field, begin / end edit (drags as one undo step) |
-//! | log | [`log`] | — (level filters are panel state) |
-//! | stats | [`stats`] | — |
-//! | toolbar | [`toolbar`] | play, pause, step, stop, undo, redo, gizmo mode, focus |
-//! | viewport | [`viewport`] | — (the editor routes pointer input over its node) |
-//!
-//! The tree, virtualized list, property grid and docking widgets of UI slice U5 replace the
-//! simple versions here as they land; the panels' requests stay the same (DECISIONS.md #11).
+//! | hierarchy | `tree_view` over the `Parent` / `Children` tree | select (replace, add, toggle), focus |
+//! | inspector | `property_grid` over the type registry ([`inspect_entity`]) | set field, begin / end edit |
+//! | log | `virtual_list` of the log buffer, following the end | — |
+//! | stats | frame and phase times, a frame-time graph | — |
+//! | menu bar, toolbar | `menu_bar`, buttons | undo, redo, play, pause, step, stop, gizmo mode, focus |
+//! | scene | `viewport` node on the engine's texture | — (its events go to the editor's tools) |
 #![forbid(unsafe_code)]
 
+mod inspect;
 mod styles;
 
+use std::collections::BTreeSet;
+
+pub use inspect::{FieldWrite, InspectorModel, inspect_entity, pretty, split_path};
+
 use pragma_editor_core::pragma_ecs::{Entity, Query, With, Without, World};
-use pragma_editor_core::pragma_runtime::prelude::{Children, Parent, Transform};
+use pragma_editor_core::pragma_runtime::prelude::{Children, Name, Parent, Transform};
+use pragma_editor_core::pragma_runtime::reflect::TypeRegistry;
 use pragma_editor_core::{
-    CommandStack, EditorRequest, FieldKind, FieldValue, Gizmo, GizmoMode, Inspectors, LogBuffer,
-    LogFilter, LogLevel, Name, PlayState, SelectMode, Selection, StatsHistory, euler_degrees,
-    from_euler_degrees,
+    CommandStack, EditorRequest, Gizmo, GizmoMode, LogBuffer, LogFilter, LogLevel, PlayState,
+    SelectMode, Selection, StatsHistory,
 };
-use pragma_ui::core::id::{ImageId, NodeId};
-use pragma_ui::core::tree::NodeKind;
-use pragma_ui::prelude::{Im, StateFlags};
-use pragma_ui::widgets::{DragInput, ImWidgets, Pressable};
+use pragma_ui::core::geometry::Rect;
+use pragma_ui::core::id::NodeId;
+use pragma_ui::core::texture::ExternalTexture;
+use pragma_ui::prelude::Im;
+use pragma_ui::widgets::dock::{Axis, DockLayout, DockNode, TabId};
+use pragma_ui::widgets::inspect::{EditPhase, PropertyPath};
+use pragma_ui::widgets::list::{TreeItem, TreeModel, TreeState};
+use pragma_ui::widgets::{ImWidgets, ViewportResponse, scroll_list_to_end};
 
 use styles::{BAR_LEVELS, PanelStyles};
+
+/// The dock tabs of the editor.
+pub mod tabs {
+    use pragma_ui::widgets::dock::TabId;
+
+    /// The hierarchy.
+    pub const HIERARCHY: TabId = TabId(1);
+    /// The scene view.
+    pub const SCENE: TabId = TabId(2);
+    /// The inspector.
+    pub const INSPECTOR: TabId = TabId(3);
+    /// The log.
+    pub const LOG: TabId = TabId(4);
+    /// The stats.
+    pub const STATS: TabId = TabId(5);
+}
+
+/// A tab's title.
+#[must_use]
+pub fn tab_title(tab: TabId) -> String {
+    match tab {
+        tabs::HIERARCHY => "Hierarchy",
+        tabs::SCENE => "Scene",
+        tabs::INSPECTOR => "Inspector",
+        tabs::LOG => "Log",
+        tabs::STATS => "Stats",
+        _ => "?",
+    }
+    .to_owned()
+}
+
+/// The default docked layout: the hierarchy on the left; the scene over the log in the middle;
+/// the inspector over the stats on the right.
+#[must_use]
+pub fn default_layout() -> DockLayout {
+    DockLayout::new(DockNode::split(
+        Axis::Horizontal,
+        0.18,
+        DockNode::tabs(&[tabs::HIERARCHY]),
+        DockNode::split(
+            Axis::Horizontal,
+            0.70,
+            DockNode::split(
+                Axis::Vertical,
+                0.72,
+                DockNode::tabs(&[tabs::SCENE]),
+                DockNode::tabs(&[tabs::LOG]),
+            ),
+            DockNode::split(
+                Axis::Vertical,
+                0.66,
+                DockNode::tabs(&[tabs::INSPECTOR]),
+                DockNode::tabs(&[tabs::STATS]),
+            ),
+        ),
+    ))
+}
 
 /// What a panel reads and where it queues its requests.
 #[derive(Debug)]
 pub struct PanelCx<'a> {
     /// The edited world (read only).
     pub world: &'a World,
+    /// The world's type registry (the inspector's reflection).
+    pub registry: &'a TypeRegistry,
     /// The selection.
     pub selection: &'a Selection,
-    /// Field access for the inspector.
-    pub inspectors: &'a Inspectors,
     /// The history (for the undo / redo labels).
     pub history: &'a CommandStack,
     /// Play state.
@@ -54,52 +118,100 @@ pub struct PanelCx<'a> {
     pub stats: &'a StatsHistory,
     /// How a click in the hierarchy selects (from the held modifiers).
     pub select_mode: SelectMode,
+    /// The engine's viewport texture and its size in pixels.
+    pub viewport: (ExternalTexture, (u32, u32)),
     /// The queue the panels push to.
     pub requests: &'a mut Vec<EditorRequest>,
 }
 
-/// The inspector's interaction state across frames: the field being dragged or typed into, whose
-/// edits form one undo step.
+/// The inspector's state across frames: whether a grid drag holds an edit group open, and the
+/// properties whose last write the registry refused.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InspectorState {
-    editing: Option<(Entity, String, String)>,
-    touched: bool,
+    open: bool,
+    entity: Option<Entity>,
+    errors: Vec<(PropertyPath, String)>,
 }
 
 impl InspectorState {
-    /// The field under an interaction (`entity`, component, field).
+    /// Whether a grid drag holds an edit group open.
     #[must_use]
-    pub fn editing(&self) -> Option<(Entity, &str, &str)> {
-        self.editing
-            .as_ref()
-            .map(|(e, c, f)| (*e, c.as_str(), f.as_str()))
+    pub fn is_editing(&self) -> bool {
+        self.open
+    }
+
+    /// Marks a refused write of `component.path` (shown on its row until the next edit of it or
+    /// another selection).
+    pub fn set_error(&mut self, component: &str, path: &str, error: String) {
+        let p = property_path(component, path);
+        self.errors.retain(|(q, _)| *q != p);
+        self.errors.push((p, error));
+    }
+
+    /// The refused writes.
+    #[must_use]
+    pub fn errors(&self) -> &[(PropertyPath, String)] {
+        &self.errors
     }
 }
 
-/// The panels' own state (the log filter, the inspector's interaction).
+/// The property path of a component's field path (`pragma.Transform`, `translation.x`).
+#[must_use]
+pub fn property_path(component: &str, path: &str) -> PropertyPath {
+    let mut p = PropertyPath::root().field(component);
+    for part in path.split('.').filter(|s| !s.is_empty()) {
+        let (name, rest) = part.split_once('[').map_or((part, ""), |(n, r)| (n, r));
+        if !name.is_empty() {
+            p = p.field(name);
+        }
+        for idx in rest.split('[') {
+            if let Ok(i) = idx.trim_end_matches(']').parse::<u32>() {
+                p = p.index(i);
+            }
+        }
+    }
+    p
+}
+
+/// The panels' own state: the dock layout, the hierarchy's expansion, the log's filter.
 #[derive(Debug, Clone)]
 pub struct PanelState {
-    /// The inspector's interaction.
+    /// The docks.
+    pub layout: DockLayout,
+    /// The hierarchy's expanded items.
+    pub tree: TreeState,
+    /// Items seen once (new parents start expanded).
+    seen: BTreeSet<TreeItem>,
+    /// The inspector.
     pub inspector: InspectorState,
     /// What the log shows (from `DEBUG` up by default).
     pub log_filter: LogFilter,
+    log_seen: u64,
+    follow_log: bool,
+    /// The grid is drawn in the scene view (View menu).
+    pub show_grid: bool,
 }
 
 impl Default for PanelState {
     fn default() -> Self {
         Self {
+            layout: default_layout(),
+            tree: TreeState::new(),
+            seen: BTreeSet::new(),
             inspector: InspectorState::default(),
             log_filter: LogFilter::at_least(LogLevel::Debug),
+            log_seen: 0,
+            follow_log: true,
+            show_grid: true,
         }
     }
 }
 
-/// One row of the hierarchy: an entity at a depth.
+/// One row of the hierarchy (fully expanded): an entity at a depth.
 ///
 /// ```
-/// use pragma_editor_core::Name;
 /// use pragma_editor_core::pragma_ecs::World;
-/// use pragma_editor_core::pragma_runtime::prelude::{Transform, set_parent};
+/// use pragma_editor_core::pragma_runtime::prelude::{Name, Transform, set_parent};
 /// use pragma_editor_panels::hierarchy_rows;
 ///
 /// let mut world = World::new();
@@ -118,13 +230,13 @@ pub struct HierarchyRow {
     pub entity: Entity,
     /// 0 for roots.
     pub depth: usize,
-    /// Its [`Name`], or `Entity <index>v<generation>`.
+    /// Its `Name`, or `Entity <index>v<generation>`.
     pub label: String,
     /// Its child count.
     pub children: usize,
 }
 
-/// The label of an entity: its [`Name`] or `Entity <index>v<generation>`.
+/// The label of an entity: its `Name` or `Entity <index>v<generation>`.
 #[must_use]
 pub fn entity_label(world: &World, entity: Entity) -> String {
     world.get::<Name>(entity).map_or_else(
@@ -133,10 +245,10 @@ pub fn entity_label(world: &World, entity: Entity) -> String {
     )
 }
 
-/// The hierarchy as rows, depth first: roots are entities with a `Transform` or a [`Name`] and
-/// no `Parent`, in entity order; children in attachment order.
+/// The roots of the hierarchy: entities with a `Transform` or a `Name` and no `Parent`, in
+/// entity order.
 #[must_use]
-pub fn hierarchy_rows(world: &World) -> Vec<HierarchyRow> {
+pub fn hierarchy_roots(world: &World) -> Vec<Entity> {
     let mut roots: Vec<Entity> = Vec::new();
     if let Ok(mut q) = Query::<Entity, (With<Transform>, Without<Parent>)>::new()
         && let Ok(it) = q.iter(world)
@@ -149,19 +261,31 @@ pub fn hierarchy_rows(world: &World) -> Vec<HierarchyRow> {
         roots.extend(it);
     }
     roots.sort_unstable();
+    roots
+}
+
+fn children_of(world: &World, e: Entity) -> Vec<Entity> {
+    world
+        .get::<Children>(e)
+        .map(|c| c.as_slice().to_vec())
+        .unwrap_or_default()
+}
+
+/// The hierarchy as rows, depth first, every parent expanded.
+#[must_use]
+pub fn hierarchy_rows(world: &World) -> Vec<HierarchyRow> {
     let mut rows = Vec::new();
-    // Depth first with an explicit stack (no recursion on user data); a cycle cannot happen in
-    // the runtime's hierarchy, but the visited check keeps a corrupt one finite.
-    let mut stack: Vec<(Entity, usize)> = roots.into_iter().rev().map(|e| (e, 0)).collect();
+    let mut stack: Vec<(Entity, usize)> = hierarchy_roots(world)
+        .into_iter()
+        .rev()
+        .map(|e| (e, 0))
+        .collect();
     let mut seen = std::collections::HashSet::new();
     while let Some((e, depth)) = stack.pop() {
         if !seen.insert(e) {
             continue;
         }
-        let kids: Vec<Entity> = world
-            .get::<Children>(e)
-            .map(|c| c.as_slice().to_vec())
-            .unwrap_or_default();
+        let kids = children_of(world, e);
         rows.push(HierarchyRow {
             entity: e,
             depth,
@@ -175,6 +299,42 @@ pub fn hierarchy_rows(world: &World) -> Vec<HierarchyRow> {
     rows
 }
 
+/// The world as a tree model: items are `Entity::to_bits`.
+struct WorldTree<'a> {
+    world: &'a World,
+}
+
+impl TreeModel for WorldTree<'_> {
+    fn roots(&mut self, out: &mut Vec<TreeItem>) {
+        out.extend(
+            hierarchy_roots(self.world)
+                .into_iter()
+                .map(|e| TreeItem(e.to_bits())),
+        );
+    }
+
+    fn children(&mut self, item: TreeItem, out: &mut Vec<TreeItem>) {
+        out.extend(
+            children_of(self.world, Entity::from_bits(item.0))
+                .into_iter()
+                .map(|e| TreeItem(e.to_bits())),
+        );
+    }
+
+    fn has_children(&self, item: TreeItem) -> bool {
+        self.world
+            .get::<Children>(Entity::from_bits(item.0))
+            .is_some_and(|c| !c.is_empty())
+    }
+
+    fn label(&self, item: TreeItem) -> String {
+        entity_label(self.world, Entity::from_bits(item.0))
+    }
+}
+
+/// The height of a hierarchy row in logical pixels (the tree widget's).
+pub const TREE_ROW_HEIGHT: f32 = 20.0;
+
 #[track_caller]
 fn text(im: &mut Im<'_>, rules: &std::sync::Arc<pragma_ui::style::StyleRules>, s: &str) -> NodeId {
     let n = im.text_node();
@@ -183,566 +343,28 @@ fn text(im: &mut Im<'_>, rules: &std::sync::Arc<pragma_ui::style::StyleRules>, s
     n
 }
 
-/// A pane: a titled column.
-#[track_caller]
-fn pane<R>(im: &mut Im<'_>, title: &str, f: impl FnOnce(&mut Im<'_>) -> R) -> R {
-    let s = PanelStyles::of(im);
-    let node = im.node();
-    im.style(node, &s.pane);
-    im.children(node, |im| {
-        text(im, &s.pane_title, title);
-        f(im)
-    })
-}
-
-/// The hierarchy panel: the entity tree, the selected rows highlighted; a click selects by
-/// [`PanelCx::select_mode`]. Returns the row nodes by entity (for tests and scripts).
-pub fn hierarchy(im: &mut Im<'_>, cx: &mut PanelCx<'_>, height: f32) -> Vec<(Entity, NodeId)> {
-    let s = PanelStyles::of(im);
-    let rows = hierarchy_rows(cx.world);
-    let mut nodes = Vec::with_capacity(rows.len());
-    pane(im, &format!("Hierarchy · {} entities", rows.len()), |im| {
-        im.scroll_area(height, |im| {
-            let list = im.node();
-            im.style(list, &s.log_list);
-            im.children(list, |im| {
-                for row in &rows {
-                    let node = im.id(row.entity.to_bits()).node();
-                    im.style(node, &s.tree_row);
-                    im.attach_once(node, Pressable::default);
-                    im.state(node, StateFlags::CHECKED, cx.selection.contains(row.entity));
-                    im.children(node, |im| {
-                        let indent = "    ".repeat(row.depth);
-                        text(im, &s.tree_text, &format!("{indent}{}", row.label));
-                        if row.children > 0 {
-                            text(im, &s.tree_text_muted, &format!("({})", row.children));
-                        }
-                        if cx.selection.primary() == Some(row.entity) {
-                            text(im, &s.tree_text_muted, "primary");
-                        }
-                    });
-                    let frame = im.frame();
-                    if im
-                        .behavior::<Pressable>(node)
-                        .is_some_and(|p| p.activated == frame)
-                    {
-                        cx.requests.push(EditorRequest::Select {
-                            entity: row.entity,
-                            mode: cx.select_mode,
-                        });
-                    }
-                    nodes.push((row.entity, node));
-                }
-            });
-        });
-    });
-    nodes
-}
-
-/// What an inspector field reported this frame.
-struct FieldEdit {
-    value: Option<FieldValue>,
-    active: bool,
-}
-
-#[track_caller]
-fn drag(
-    im: &mut Im<'_>,
-    key: (u64, &str, &str, u8),
-    label: &str,
-    v: &mut f32,
-    speed: f32,
-    nodes: &mut Vec<(String, NodeId)>,
-) -> (bool, bool) {
-    let r = im.id(key).drag_value(label, v, speed);
-    let dragging = im.behavior::<DragInput>(r.node).is_some_and(|b| b.dragging);
-    let name = if label.is_empty() {
-        format!("{}.{}", key.1, key.2)
-    } else {
-        format!("{}.{}.{label}", key.1, key.2)
-    };
-    nodes.push((name, r.node));
-    (r.changed, dragging || r.focused && r.changed)
-}
-
-fn field_editor(
-    im: &mut Im<'_>,
-    s: &PanelStyles,
-    entity: Entity,
-    component: &str,
-    info: &pragma_editor_core::FieldInfo,
-    value: &FieldValue,
-    nodes: &mut Vec<(String, NodeId)>,
-) -> FieldEdit {
-    let key = entity.to_bits();
-    let mut out = FieldEdit {
-        value: None,
-        active: false,
-    };
-    let row = im.id((key, component, info.name)).node();
-    im.style(row, &s.field_row);
-    im.children(row, |im| {
-        text(im, &s.field_label, info.name);
-        match (info.kind, value) {
-            (FieldKind::Vec3, FieldValue::Vec3(v)) => {
-                let mut v = *v;
-                let mut changed = false;
-                for (i, (label, c)) in [("X", &mut v.x), ("Y", &mut v.y), ("Z", &mut v.z)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let (ch, act) = drag(
-                        im,
-                        (key, component, info.name, i as u8),
-                        label,
-                        c,
-                        info.speed,
-                        nodes,
-                    );
-                    changed |= ch;
-                    out.active |= act;
-                }
-                if changed {
-                    out.value = Some(FieldValue::Vec3(v));
-                }
-            }
-            (FieldKind::Quat, FieldValue::Quat(q)) => {
-                let mut a = euler_degrees(*q);
-                let mut changed = false;
-                let [y, p, r] = &mut a;
-                for (i, (label, c)) in [("Yaw", y), ("Pitch", p), ("Roll", r)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let (ch, act) = drag(
-                        im,
-                        (key, component, info.name, i as u8),
-                        label,
-                        c,
-                        info.speed,
-                        nodes,
-                    );
-                    changed |= ch;
-                    out.active |= act;
-                }
-                if changed {
-                    out.value = Some(FieldValue::Quat(from_euler_degrees(a)));
-                }
-            }
-            (FieldKind::Float, FieldValue::Float(f)) => {
-                let mut f = *f;
-                let (ch, act) = drag(
-                    im,
-                    (key, component, info.name, 0),
-                    "",
-                    &mut f,
-                    info.speed,
-                    nodes,
-                );
-                out.active |= act;
-                if ch {
-                    out.value = Some(FieldValue::Float(f));
-                }
-            }
-            (FieldKind::Int, FieldValue::Int(i)) => {
-                #[allow(clippy::cast_precision_loss)]
-                let mut f = *i as f32;
-                let (ch, act) = drag(
-                    im,
-                    (key, component, info.name, 0),
-                    "",
-                    &mut f,
-                    info.speed.max(0.05),
-                    nodes,
-                );
-                out.active |= act;
-                #[allow(clippy::cast_possible_truncation)]
-                let n = pragma_editor_core::pragma_math::scalar::round(f) as i64;
-                if ch && n != *i {
-                    out.value = Some(FieldValue::Int(n));
-                }
-            }
-            (FieldKind::Bool, FieldValue::Bool(b)) => {
-                let mut b = *b;
-                let r = im.id((key, component, info.name)).checkbox("", &mut b);
-                nodes.push((format!("{component}.{}", info.name), r.node));
-                if r.changed {
-                    out.value = Some(FieldValue::Bool(b));
-                }
-            }
-            (FieldKind::Text, FieldValue::Text(t)) => {
-                let mut t = t.clone();
-                let r = im.id((key, component, info.name)).text_field(&mut t);
-                nodes.push((format!("{component}.{}", info.name), r.node));
-                out.active = r.focused;
-                if r.changed {
-                    out.value = Some(FieldValue::Text(t));
-                }
-            }
-            (_, other) => {
-                text(im, &s.mono, &other.to_string());
-            }
-        }
-    });
-    out
-}
-
-/// The inspector: the primary selected entity's components through the [`Inspectors`]. A drag
-/// (or typing into a field) opens an edit group, so the whole interaction undoes as one step.
-/// Returns the field editors' nodes by name (`transform.translation.X`, `name.name`).
-pub fn inspector(
-    im: &mut Im<'_>,
-    cx: &mut PanelCx<'_>,
-    state: &mut InspectorState,
-) -> Vec<(String, NodeId)> {
-    let s = PanelStyles::of(im);
-    let mut nodes = Vec::new();
-    let mut active_now: Option<(Entity, String, String)> = None;
-    let mut edits: Vec<(Entity, String, String, FieldValue)> = Vec::new();
-    pane(im, "Inspector", |im| {
-        let Some(e) = cx.selection.primary() else {
-            text(im, &s.tree_text_muted, "Nothing selected");
-            return;
-        };
-        let more = cx.selection.len().saturating_sub(1);
-        im.row(|im| {
-            text(im, &s.tree_text, &entity_label(cx.world, e));
-            text(
-                im,
-                &s.tree_text_muted,
-                &format!("{}v{}", e.index(), e.generation()),
-            );
-            if more > 0 {
-                text(im, &s.badge, &format!("+{more} selected"));
-            }
-        });
-        for access in cx.inspectors.on(cx.world, e) {
-            let comp = access.name();
-            text(im, &s.component_title, comp);
-            for info in access.fields() {
-                let Ok(value) = access.get(cx.world, e, info.name) else {
-                    continue;
-                };
-                let edit = field_editor(im, &s, e, comp, info, &value, &mut nodes);
-                if edit.active {
-                    active_now = Some((e, comp.to_owned(), info.name.to_owned()));
-                }
-                if let Some(v) = edit.value {
-                    edits.push((e, comp.to_owned(), info.name.to_owned(), v));
-                }
-            }
-        }
-    });
-    // The edit group: open while a field is under an interaction, closed when it ends.
-    if state.editing.is_some() && state.editing != active_now {
-        if state.touched {
-            cx.requests.push(EditorRequest::EndEdit);
-        }
-        state.editing = None;
-        state.touched = false;
-    }
-    for (entity, component, field, value) in edits {
-        let target = Some((entity, component.clone(), field.clone()));
-        let grouped = active_now == target;
-        if grouped && state.editing.is_none() {
-            cx.requests.push(EditorRequest::BeginEdit(format!(
-                "Edit {component}.{field}"
-            )));
-            state.editing = target;
-            state.touched = true;
-        }
-        cx.requests.push(EditorRequest::SetField {
-            entity,
-            component,
-            field,
-            value,
-        });
-    }
-    nodes
-}
-
-/// The log: the last `lines` records that pass the panel's filter, newest at the bottom, with
-/// level toggles; `height` is the list's height in logical pixels.
-pub fn log(im: &mut Im<'_>, cx: &PanelCx<'_>, filter: &mut LogFilter, height: f32, lines: usize) {
-    let s = PanelStyles::of(im);
-    let records = cx.log.tail(filter, lines);
-    let title = format!(
-        "Log · {} kept · {} warnings · {} errors",
-        cx.log.len(),
-        cx.log.count(LogLevel::Warn),
-        cx.log.count(LogLevel::Error)
-    );
-    pane(im, &title, |im| {
-        im.row(|im| {
-            for level in [
-                LogLevel::Debug,
-                LogLevel::Info,
-                LogLevel::Warn,
-                LogLevel::Error,
-            ] {
-                let mut on = filter.shows(level);
-                if im.id(level.name()).checkbox(level.name(), &mut on).changed {
-                    filter.set_level(level, on);
-                }
-            }
-        });
-        // The newest records at the bottom (the virtualized list of UI slice U5 adds scrolling
-        // back through the whole buffer).
-        let list = im.node();
-        im.style(list, &s.log_list);
-        let _ = height;
-        im.children(list, |im| {
-            for r in &records {
-                let rules = match r.level {
-                    LogLevel::Trace => &s.log_line[0],
-                    LogLevel::Debug => &s.log_line[1],
-                    LogLevel::Info => &s.log_line[2],
-                    LogLevel::Warn => &s.log_line[3],
-                    _ => &s.log_line[4],
-                };
-                let line = format!("{:>5}  {:<14} {}", r.level.name(), r.target, r.message);
-                text(im, rules, &line);
-            }
-        });
-    });
-}
-
-/// The stats: frame and phase times, entity count, a frame-time graph.
-pub fn stats(im: &mut Im<'_>, cx: &PanelCx<'_>) {
-    let s = PanelStyles::of(im);
-    pane(im, "Stats", |im| {
-        let avg = cx.stats.average_frame_time();
-        let max = cx.stats.max_frame_time();
-        text(
-            im,
-            &s.mono,
-            &format!(
-                "frame {:.2} ms avg · {:.2} ms max",
-                avg.as_secs_f64() * 1e3,
-                max.as_secs_f64() * 1e3
-            ),
-        );
-        if let Some(last) = cx.stats.last() {
-            text(
-                im,
-                &s.mono,
-                &format!(
-                    "entities {} · fixed steps {} · faults {}",
-                    last.entities, last.fixed_steps, last.faults
-                ),
-            );
-            for (name, d) in &last.phases {
-                text(
-                    im,
-                    &s.tree_text_muted,
-                    &format!("{name:<12} {:>7.3} ms", d.as_secs_f64() * 1e3),
-                );
-            }
-        }
-        let graph = im.node();
-        im.style(graph, &s.graph);
-        let peak = max.as_secs_f64().max(1e-6);
-        im.children(graph, |im| {
-            for t in cx.stats.frame_times() {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    clippy::cast_precision_loss
-                )]
-                let k = ((t.as_secs_f64() / peak) * BAR_LEVELS as f64).round() as usize;
-                let bar = im.node();
-                if let Some(rules) = s.bars.get(k.min(BAR_LEVELS)) {
-                    im.style(bar, rules);
-                }
-            }
-        });
-    });
-}
-
-/// The toolbar: play controls, undo / redo with the step's label, the gizmo mode, focus.
-/// Returns the buttons' nodes by name (`play`, `step`, `stop`, `undo`, `redo`, `mode`, `focus`).
-pub fn toolbar(im: &mut Im<'_>, cx: &mut PanelCx<'_>) -> Vec<(&'static str, NodeId)> {
-    let s = PanelStyles::of(im);
-    let bar = im.node();
-    let mut nodes = Vec::new();
-    im.style(bar, &s.toolbar);
-    im.children(bar, |im| {
-        let (play_label, play_req) = match cx.play {
-            PlayState::Playing => ("Pause", EditorRequest::Pause),
-            _ => ("Play", EditorRequest::Play),
-        };
-        let r = im.button(play_label);
-        nodes.push(("play", r.node));
-        if r.clicked {
-            cx.requests.push(play_req);
-        }
-        let r = im.button("Step");
-        nodes.push(("step", r.node));
-        if r.clicked {
-            cx.requests.push(EditorRequest::Step(1));
-        }
-        let r = im.button("Stop");
-        nodes.push(("stop", r.node));
-        if r.clicked {
-            cx.requests.push(EditorRequest::Stop);
-        }
-        let state = match cx.play {
-            PlayState::Editing => "editing",
-            PlayState::Playing => "playing",
-            _ => "paused",
-        };
-        text(im, &s.badge, state);
-        let undo = cx
-            .history
-            .undo_label()
-            .map_or_else(|| "Undo".to_owned(), |l| format!("Undo {l}"));
-        let r = im.button(&undo);
-        nodes.push(("undo", r.node));
-        if r.clicked {
-            cx.requests.push(EditorRequest::Undo);
-        }
-        let r = im.button("Redo");
-        nodes.push(("redo", r.node));
-        if r.clicked {
-            cx.requests.push(EditorRequest::Redo);
-        }
-        let mode = match cx.gizmo.mode {
-            GizmoMode::Translate => "Move (W)",
-            _ => "Rotate (E)",
-        };
-        let r = im.button(mode);
-        nodes.push(("mode", r.node));
-        if r.clicked {
-            let next = match cx.gizmo.mode {
-                GizmoMode::Translate => GizmoMode::Rotate,
-                _ => GizmoMode::Translate,
-            };
-            cx.requests.push(EditorRequest::SetGizmoMode(next));
-        }
-        let r = im.button("Focus (F)");
-        nodes.push(("focus", r.node));
-        if r.clicked {
-            cx.requests.push(EditorRequest::FocusSelection);
-        }
-        let spacer = im.node();
-        im.style(spacer, &s.spacer);
-        text(
-            im,
-            &s.tree_text_muted,
-            &format!(
-                "history {} · redo {}",
-                cx.history.undo_len(),
-                cx.history.redo_len()
-            ),
-        );
-    });
-    nodes
-}
-
-/// The viewport: the engine's texture (`image`) in a frame of `width` × `height` logical pixels.
-/// Returns the image node: the editor routes pointer input over it to the viewport tools.
-pub fn viewport(im: &mut Im<'_>, image: Option<ImageId>, width: f32, height: f32) -> NodeId {
-    let s = PanelStyles::of(im);
-    let frame = im.node();
-    im.style(frame, &s.viewport_frame);
-    im.children(frame, |im| {
-        let node = im.node_kind(NodeKind::Image);
-        let rules = match im.resource_or_insert_with(ViewportStyle::default) {
-            Some(cache) => cache.get(width, height),
-            None => ViewportStyle::default().get(width, height),
-        };
-        im.style(node, &rules);
-        if let Some(id) = image {
-            let _ = im.ui_mut().set_image(node, id);
-        }
-        node
-    })
-}
-
-/// The viewport image's size style, rebuilt only when the size changes.
-#[derive(Debug, Default)]
-struct ViewportStyle {
-    size: (f32, f32),
-    rules: Option<std::sync::Arc<pragma_ui::style::StyleRules>>,
-}
-
-impl ViewportStyle {
-    fn get(&mut self, w: f32, h: f32) -> std::sync::Arc<pragma_ui::style::StyleRules> {
-        match &self.rules {
-            Some(r) if self.size == (w, h) => std::sync::Arc::clone(r),
-            _ => {
-                let r = std::sync::Arc::new(pragma_ui::style::StyleRules::new(
-                    pragma_ui::style::Style::new().size(w, h).shrink(0.0),
-                ));
-                self.size = (w, h);
-                self.rules = Some(std::sync::Arc::clone(&r));
-                r
-            }
-        }
-    }
-}
-
-/// The sizes of the default docked layout, in logical pixels.
-///
-/// ```
-/// use pragma_editor_panels::DockLayout;
-/// let d = DockLayout::for_window(1600.0, 900.0);
-/// assert!(d.viewport.0 > 600.0 && d.left > 0.0 && d.right > 0.0);
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct DockLayout {
-    /// The left column (hierarchy).
-    pub left: f32,
-    /// The right column (inspector, stats).
-    pub right: f32,
-    /// The viewport's size.
-    pub viewport: (f32, f32),
-    /// The log's list height.
-    pub log: f32,
-    /// The hierarchy's list height.
-    pub hierarchy: f32,
-}
-
-impl DockLayout {
-    /// The default layout of a window: hierarchy left, inspector and stats right, toolbar, viewport
-    /// and log in the middle.
-    #[must_use]
-    pub fn for_window(width: f32, height: f32) -> Self {
-        let left = (width * 0.16).clamp(180.0, 300.0);
-        let right = (width * 0.28).clamp(300.0, 440.0);
-        let gaps = 4.0 * 8.0;
-        let vw = (width - left - right - gaps).max(64.0);
-        let log = (height * 0.17).clamp(80.0, 220.0);
-        let vh = (height - log - 150.0).max(64.0);
-        Self {
-            left,
-            right,
-            viewport: (vw, vh),
-            log,
-            hierarchy: (height - 90.0).max(60.0),
-        }
-    }
-}
-
-/// The nodes a frame of [`dock`] produced, for routing input and for scripts.
+/// The nodes a frame of the panels produced, for routing input and for scripts.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct DockNodes {
-    /// The viewport image.
-    pub viewport: Option<NodeId>,
-    /// The hierarchy rows.
-    pub rows: Vec<(Entity, NodeId)>,
-    /// The inspector's field editors by name.
+    /// The scene view.
+    pub viewport: Option<ViewportResponse>,
+    /// The hierarchy's list node and scroll offset.
+    pub tree_list: Option<(NodeId, f64)>,
+    /// The inspector's rows by property path (`pragma.Transform.translation`).
     pub fields: Vec<(String, NodeId)>,
     /// The toolbar's buttons by name.
     pub buttons: Vec<(&'static str, NodeId)>,
+    /// The menu titles and items by text.
+    pub menus: Vec<(String, NodeId)>,
+    /// The dock tabs' nodes.
+    pub tabs: Vec<(TabId, NodeId)>,
+    /// The docks' content rectangles by shown tab.
+    pub shown: Vec<(TabId, Rect)>,
 }
 
 impl DockNodes {
-    /// A field editor's node (`transform.translation.X`).
+    /// An inspector row's node (`pragma.Transform.translation`).
     #[must_use]
     pub fn field(&self, name: &str) -> Option<NodeId> {
         self.fields
@@ -760,64 +382,390 @@ impl DockNodes {
             .map(|(_, id)| *id)
     }
 
-    /// A hierarchy row's node.
+    /// A menu title's or item's node.
     #[must_use]
-    pub fn row(&self, entity: Entity) -> Option<NodeId> {
-        self.rows
+    pub fn menu(&self, text: &str) -> Option<NodeId> {
+        self.menus
             .iter()
-            .find(|(e, _)| *e == entity)
+            .find(|(n, _)| n == text)
             .map(|(_, id)| *id)
+    }
+
+    /// The rectangle of a hierarchy row by index in `rows` (all expanded), given the list's rect.
+    #[must_use]
+    pub fn tree_row_rect(&self, list: Rect, index: usize) -> Rect {
+        let scroll = self.tree_list.map_or(0.0, |t| t.1);
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        let y = list.min.y + index as f32 * TREE_ROW_HEIGHT - scroll as f32;
+        Rect::new(
+            pragma_ui::core::geometry::Vec2::new(list.min.x, y),
+            pragma_ui::core::geometry::Vec2::new(list.max.x, y + TREE_ROW_HEIGHT),
+        )
     }
 }
 
-/// The default docked layout: toolbar on top; hierarchy | viewport over log | inspector over
-/// stats.
-pub fn dock(
+/// The hierarchy: a tree of the entities; parents start expanded; a click selects by
+/// [`PanelCx::select_mode`], a double click focuses, a secondary click opens a context menu.
+pub fn hierarchy(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) -> (NodeId, f64) {
+    // New parents start expanded.
+    for row in hierarchy_rows(cx.world) {
+        let item = TreeItem(row.entity.to_bits());
+        if row.children > 0 && state.seen.insert(item) {
+            state.tree.set_expanded(item, true);
+        }
+    }
+    state.tree.selected = cx.selection.primary().map(|e| TreeItem(e.to_bits()));
+    let mut model = WorldTree { world: cx.world };
+    let r = im.tree_view(&mut state.tree, &mut model);
+    if let Some(item) = r.selected {
+        cx.requests.push(EditorRequest::Select {
+            entity: Entity::from_bits(item.0),
+            mode: cx.select_mode,
+        });
+    }
+    if r.activated.is_some() {
+        cx.requests.push(EditorRequest::FocusSelection);
+    }
+    if let Some((item, at)) = r.context_menu {
+        cx.requests.push(EditorRequest::Select {
+            entity: Entity::from_bits(item.0),
+            mode: SelectMode::Replace,
+        });
+        im.open_context_menu("hierarchy", at);
+    }
+    im.context_menu("hierarchy", |im| {
+        if im.menu_item_with("Focus", Some("F"), true).clicked {
+            cx.requests.push(EditorRequest::FocusSelection);
+        }
+        if im.menu_item("Deselect").clicked {
+            cx.requests.push(EditorRequest::ClearSelection);
+        }
+    });
+    (r.list.node, r.list.scroll)
+}
+
+/// The inspector: the primary selected entity's reflected components in a property grid. A drag
+/// opens an edit group at its first preview and closes it at its commit, so the whole interaction
+/// undoes as one step; a refused write shows its error on the row. Returns the rows' nodes by
+/// property path.
+pub fn inspector(
+    im: &mut Im<'_>,
+    cx: &mut PanelCx<'_>,
+    state: &mut InspectorState,
+) -> Vec<(String, NodeId)> {
+    let s = PanelStyles::of(im);
+    let Some(e) = cx.selection.primary() else {
+        text(im, &s.tree_text_muted, "Nothing selected");
+        return Vec::new();
+    };
+    if state.entity != Some(e) {
+        state.entity = Some(e);
+        state.errors.clear();
+    }
+    let more = cx.selection.len().saturating_sub(1);
+    im.row(|im| {
+        text(im, &s.tree_text, &entity_label(cx.world, e));
+        text(
+            im,
+            &s.tree_text_muted,
+            &format!("{}v{}", e.index(), e.generation()),
+        );
+        if more > 0 {
+            text(im, &s.badge, &format!("+{more} selected"));
+        }
+    });
+    let model = inspect_entity(cx.world, cx.registry, e, &state.errors);
+    let r = im.property_grid(&model.tree);
+    for edit in &r.edits {
+        let Some(w) = model.write_for(&edit.path, &edit.new) else {
+            continue;
+        };
+        let p = property_path(&w.component, &w.path);
+        state.errors.retain(|(q, _)| *q != p);
+        match edit.phase {
+            EditPhase::Preview => {
+                if !state.open {
+                    state.open = true;
+                    cx.requests
+                        .push(EditorRequest::BeginEdit(format!("Edit {}", edit.path)));
+                }
+                cx.requests.push(EditorRequest::SetField {
+                    entity: e,
+                    component: w.component,
+                    path: w.path,
+                    value: w.value,
+                });
+            }
+            _ => {
+                cx.requests.push(EditorRequest::SetField {
+                    entity: e,
+                    component: w.component,
+                    path: w.path,
+                    value: w.value,
+                });
+                if state.open {
+                    state.open = false;
+                    cx.requests.push(EditorRequest::EndEdit);
+                }
+            }
+        }
+    }
+    r.rows.iter().map(|(p, n)| (p.to_string(), *n)).collect()
+}
+
+/// The log: the records that pass the filter in a virtualized list that follows the end while
+/// it is scrolled to the end; level toggles above.
+pub fn log(im: &mut Im<'_>, cx: &PanelCx<'_>, state: &mut PanelState) {
+    let filter = &mut state.log_filter;
+    im.row(|im| {
+        for level in [
+            LogLevel::Debug,
+            LogLevel::Info,
+            LogLevel::Warn,
+            LogLevel::Error,
+        ] {
+            let mut on = filter.shows(level);
+            if im.id(level.name()).checkbox(level.name(), &mut on).changed {
+                filter.set_level(level, on);
+            }
+        }
+        im.small(&format!(
+            "{} kept · {} warnings · {} errors",
+            cx.log.len(),
+            cx.log.count(LogLevel::Warn),
+            cx.log.count(LogLevel::Error)
+        ));
+    });
+    let records = cx.log.snapshot(filter);
+    let r = im.virtual_list(records.len(), 18.0, |im, i| {
+        if let Some(r) = records.get(i) {
+            im.id(r.seq).row_text(&format!(
+                "{:>5}  {:<14} {}",
+                r.level.name(),
+                r.target,
+                r.message
+            ));
+        }
+    });
+    let seq = cx.log.next_seq();
+    if seq != state.log_seen {
+        state.log_seen = seq;
+        if state.follow_log {
+            scroll_list_to_end(im.ui_mut(), &r);
+        }
+    } else {
+        state.follow_log = r.at_end();
+    }
+}
+
+/// The stats: frame and phase times, entity count, a frame-time graph.
+pub fn stats(im: &mut Im<'_>, cx: &PanelCx<'_>) {
+    let s = PanelStyles::of(im);
+    let avg = cx.stats.average_frame_time();
+    let max = cx.stats.max_frame_time();
+    text(
+        im,
+        &s.mono,
+        &format!(
+            "frame {:.2} ms avg · {:.2} ms max",
+            avg.as_secs_f64() * 1e3,
+            max.as_secs_f64() * 1e3
+        ),
+    );
+    if let Some(last) = cx.stats.last() {
+        text(
+            im,
+            &s.mono,
+            &format!(
+                "entities {} · fixed steps {} · faults {}",
+                last.entities, last.fixed_steps, last.faults
+            ),
+        );
+        for (name, d) in &last.phases {
+            text(
+                im,
+                &s.tree_text_muted,
+                &format!("{name:<12} {:>7.3} ms", d.as_secs_f64() * 1e3),
+            );
+        }
+    }
+    let graph = im.node();
+    im.style(graph, &s.graph);
+    let peak = max.as_secs_f64().max(1e-6);
+    im.children(graph, |im| {
+        for t in cx.stats.frame_times() {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let k = ((t.as_secs_f64() / peak) * BAR_LEVELS as f64).round() as usize;
+            let bar = im.node();
+            if let Some(rules) = s.bars.get(k.min(BAR_LEVELS)) {
+                im.style(bar, rules);
+            }
+        }
+    });
+}
+
+/// The menu bar: Edit (undo, redo), View (grid, focus), Play, Gizmo. Returns the titles' and
+/// items' nodes by text.
+pub fn menu_bar(
     im: &mut Im<'_>,
     cx: &mut PanelCx<'_>,
     state: &mut PanelState,
-    layout: &DockLayout,
-    viewport_image: Option<ImageId>,
-) -> DockNodes {
-    let mut nodes = DockNodes::default();
-    if im.ui().resource::<CompactTheme>().is_none() {
-        pragma_ui::widgets::set_theme(im.ui_mut(), &compact_theme());
-        im.ui_mut().insert_resource(CompactTheme);
-    }
-    let columns = match im.resource_or_insert_with(DockStyles::default) {
-        Some(cache) => cache.get(layout),
-        None => DockStyles::default().get(layout),
-    };
-    im.root(|im| {
-        nodes.buttons = toolbar(im, cx);
-        let row = im.node();
-        im.style(row, &columns.row);
-        im.children(row, |im| {
-            let left = im.node();
-            im.style(left, &columns.left);
-            im.children(left, |im| {
-                nodes.rows = hierarchy(im, cx, layout.hierarchy);
-            });
-            let center = im.node();
-            im.style(center, &columns.center);
-            im.children(center, |im| {
-                nodes.viewport = Some(viewport(
-                    im,
-                    viewport_image,
-                    layout.viewport.0,
-                    layout.viewport.1,
-                ));
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let lines = (layout.log / 16.0).max(1.0) as usize;
-                log(im, cx, &mut state.log_filter, layout.log, lines);
-            });
-            let right = im.node();
-            im.style(right, &columns.right);
-            im.children(right, |im| {
-                nodes.fields = inspector(im, cx, &mut state.inspector);
-                stats(im, cx);
-            });
+) -> Vec<(String, NodeId)> {
+    let mut nodes: Vec<(String, NodeId)> = Vec::new();
+    im.menu_bar(|im| {
+        let mut item = |im: &mut Im<'_>,
+                        text: &str,
+                        key: Option<&str>,
+                        enabled: bool,
+                        req: EditorRequest,
+                        nodes: &mut Vec<(String, NodeId)>| {
+            let r = im.id(text).menu_item_with(text, key, enabled);
+            nodes.push((text.to_owned(), r.node));
+            if r.clicked {
+                cx.requests.push(req);
+            }
+        };
+        let undo = cx.history.undo_len() > 0;
+        let redo = cx.history.redo_len() > 0;
+        im.menu("Edit", |im| {
+            item(
+                im,
+                "Undo",
+                Some("Ctrl+Z"),
+                undo,
+                EditorRequest::Undo,
+                &mut nodes,
+            );
+            item(
+                im,
+                "Redo",
+                Some("Ctrl+Y"),
+                redo,
+                EditorRequest::Redo,
+                &mut nodes,
+            );
+            im.menu_separator();
+            item(
+                im,
+                "Deselect",
+                Some("Esc"),
+                true,
+                EditorRequest::ClearSelection,
+                &mut nodes,
+            );
         });
+        im.menu("View", |im| {
+            let r = im.menu_check("Show grid", &mut state.show_grid);
+            nodes.push(("Show grid".to_owned(), r.node));
+            item(
+                im,
+                "Focus selection",
+                Some("F"),
+                true,
+                EditorRequest::FocusSelection,
+                &mut nodes,
+            );
+        });
+        im.menu("Play", |im| {
+            item(
+                im,
+                "Play",
+                None,
+                cx.play != PlayState::Playing,
+                EditorRequest::Play,
+                &mut nodes,
+            );
+            item(
+                im,
+                "Pause",
+                None,
+                cx.play == PlayState::Playing,
+                EditorRequest::Pause,
+                &mut nodes,
+            );
+            item(im, "Step", None, true, EditorRequest::Step(1), &mut nodes);
+            item(
+                im,
+                "Stop",
+                None,
+                cx.play != PlayState::Editing,
+                EditorRequest::Stop,
+                &mut nodes,
+            );
+        });
+        im.menu("Gizmo", |im| {
+            let translate = EditorRequest::SetGizmoMode(GizmoMode::Translate);
+            let rotate = EditorRequest::SetGizmoMode(GizmoMode::Rotate);
+            item(im, "Move", Some("W"), true, translate, &mut nodes);
+            item(im, "Rotate", Some("E"), true, rotate, &mut nodes);
+        });
+        if let Some(bar) = im.parent() {
+            let mut n = im.ui().tree().first_child(bar);
+            for name in ["Edit", "View", "Play", "Gizmo"] {
+                let Some(c) = n else { break };
+                nodes.push((name.to_owned(), c));
+                n = im.ui().tree().next_sibling(c);
+            }
+        }
+    });
+    nodes
+}
+
+/// The toolbar: play controls, undo / redo with the step's label, the gizmo mode, focus.
+/// Returns the buttons' nodes by name (`play`, `step`, `stop`, `undo`, `redo`, `mode`, `focus`).
+pub fn toolbar(im: &mut Im<'_>, cx: &mut PanelCx<'_>) -> Vec<(&'static str, NodeId)> {
+    let s = PanelStyles::of(im);
+    let bar = im.node();
+    let mut nodes = Vec::new();
+    im.style(bar, &s.toolbar);
+    im.children(bar, |im| {
+        let (play_label, play_req) = match cx.play {
+            PlayState::Playing => ("Pause", EditorRequest::Pause),
+            _ => ("Play", EditorRequest::Play),
+        };
+        let mut button = |im: &mut Im<'_>, name: &'static str, label: &str, req: EditorRequest| {
+            let r = im.id(name).button(label);
+            nodes.push((name, r.node));
+            if r.clicked {
+                cx.requests.push(req);
+            }
+        };
+        button(im, "play", play_label, play_req);
+        button(im, "step", "Step", EditorRequest::Step(1));
+        button(im, "stop", "Stop", EditorRequest::Stop);
+        let state = match cx.play {
+            PlayState::Editing => "editing",
+            PlayState::Playing => "playing",
+            _ => "paused",
+        };
+        text(im, &s.badge, state);
+        let undo = cx
+            .history
+            .undo_label()
+            .map_or_else(|| "Undo".to_owned(), |l| format!("Undo {l}"));
+        button(im, "undo", &undo, EditorRequest::Undo);
+        button(im, "redo", "Redo", EditorRequest::Redo);
+        let (mode, next) = match cx.gizmo.mode {
+            GizmoMode::Translate => ("Move (W)", GizmoMode::Rotate),
+            _ => ("Rotate (E)", GizmoMode::Translate),
+        };
+        button(im, "mode", mode, EditorRequest::SetGizmoMode(next));
+        button(im, "focus", "Focus (F)", EditorRequest::FocusSelection);
+        let spacer = im.node();
+        im.style(spacer, &s.spacer);
+        text(
+            im,
+            &s.tree_text_muted,
+            &format!(
+                "history {} · redo {}",
+                cx.history.undo_len(),
+                cx.history.redo_len()
+            ),
+        );
     });
     nodes
 }
@@ -826,8 +774,7 @@ pub fn dock(
 #[derive(Debug)]
 struct CompactTheme;
 
-/// The editor's widget theme: the default dark theme, denser (narrower fields and drag values,
-/// so a vector's three components fit in the inspector).
+/// The editor's widget theme: the default dark theme, denser.
 #[must_use]
 pub fn compact_theme() -> pragma_ui::widgets::Theme {
     let mut t = pragma_ui::widgets::Theme::dark();
@@ -837,66 +784,41 @@ pub fn compact_theme() -> pragma_ui::widgets::Theme {
     t
 }
 
-#[derive(Debug, Default)]
-struct DockStyles {
-    key: (f32, f32, f32),
-    cached: Option<std::sync::Arc<DockColumns>>,
-}
-
-#[derive(Debug)]
-struct DockColumns {
-    row: std::sync::Arc<pragma_ui::style::StyleRules>,
-    left: std::sync::Arc<pragma_ui::style::StyleRules>,
-    center: std::sync::Arc<pragma_ui::style::StyleRules>,
-    right: std::sync::Arc<pragma_ui::style::StyleRules>,
-}
-
-impl DockStyles {
-    fn get(&mut self, l: &DockLayout) -> std::sync::Arc<DockColumns> {
-        use pragma_ui::core::props::Align;
-        use pragma_ui::style::{Style, StyleRules};
-        use std::sync::Arc;
-        let key = (l.left, l.right, l.viewport.0);
-        if let Some(c) = &self.cached
-            && self.key == key
-        {
-            return Arc::clone(c);
-        }
-        let col = |w: f32| {
-            Arc::new(StyleRules::new(
-                Style::new()
-                    .column()
-                    .gap(8.0)
-                    .width(w)
-                    .shrink(0.0)
-                    .align_items(Align::Stretch),
-            ))
-        };
-        let c = Arc::new(DockColumns {
-            row: Arc::new(StyleRules::new(
-                Style::new().row().gap(8.0).align_items(Align::Start),
-            )),
-            left: col(l.left),
-            center: Arc::new(StyleRules::new(
-                Style::new()
-                    .column()
-                    .gap(8.0)
-                    .width(l.viewport.0 + 2.0)
-                    .shrink(0.0)
-                    .align_items(Align::Stretch),
-            )),
-            right: col(l.right),
-        });
-        self.key = key;
-        self.cached = Some(Arc::clone(&c));
-        c
+/// The editor's UI: the menu bar, the toolbar and the docks. Call it at the top level of a UI
+/// frame (it builds the application root that holds menus and popups).
+pub fn dock(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) -> DockNodes {
+    let mut nodes = DockNodes::default();
+    if im.ui().resource::<CompactTheme>().is_none() {
+        pragma_ui::widgets::set_theme(im.ui_mut(), &compact_theme());
+        im.ui_mut().insert_resource(CompactTheme);
     }
+    im.app_root(|im| {
+        nodes.menus = menu_bar(im, cx, state);
+        nodes.buttons = toolbar(im, cx);
+        let mut layout = std::mem::replace(&mut state.layout, DockLayout::new(DockNode::tabs(&[])));
+        let r = im.dock(&mut layout, &tab_title, |im, tab| match tab {
+            tabs::HIERARCHY => nodes.tree_list = Some(hierarchy(im, cx, state)),
+            tabs::SCENE => {
+                let (texture, size) = cx.viewport;
+                nodes.viewport = Some(im.viewport(texture, size));
+            }
+            tabs::INSPECTOR => nodes.fields = inspector(im, cx, &mut state.inspector),
+            tabs::LOG => log(im, cx, state),
+            tabs::STATS => stats(im, cx),
+            _ => {}
+        });
+        state.layout = layout;
+        nodes.tabs = r.tab_nodes;
+        nodes.shown = r.shown;
+    });
+    nodes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pragma_editor_core::pragma_runtime::prelude::set_parent;
+    use pragma_ui::widgets::inspect::PathSegment;
 
     #[test]
     fn rows_are_depth_first_in_order() {
@@ -930,11 +852,23 @@ mod tests {
     }
 
     #[test]
-    fn dock_layout_is_positive() {
-        for (w, h) in [(640.0, 360.0), (1280.0, 720.0), (3840.0, 2160.0)] {
-            let d = DockLayout::for_window(w, h);
-            assert!(d.viewport.0 >= 64.0 && d.viewport.1 >= 64.0);
-            assert!(d.left + d.right + d.viewport.0 <= w.max(d.left + d.right + 64.0 + 32.0));
+    fn property_paths_round_trip() {
+        for (c, p) in [
+            ("pragma.Transform", "translation"),
+            ("game.Light", "materials[2].color"),
+            ("pragma.Name", ""),
+            ("game.Grid", "cells[1][3]"),
+        ] {
+            let pp = property_path(c, p);
+            assert_eq!(
+                split_path(&pp),
+                Some((c.to_owned(), p.to_owned())),
+                "{pp:?}"
+            );
         }
+        assert!(matches!(
+            property_path("x", "a").0.last(),
+            Some(PathSegment::Field(f)) if f == "a"
+        ));
     }
 }
