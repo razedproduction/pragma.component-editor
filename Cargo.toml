@@ -24,13 +24,17 @@ pragma_ecs = "1.1.0"
 # Unpublished siblings: git dependencies pinned to a commit (`rev`) and allowed in `deny.toml`
 # `[sources] allow-git` (DECISIONS.md #7).
 #
-# The runtime 0.2.0 (slice E1): App, modules, ControlEvent, RuntimeReport, transforms.
-pragma_runtime = { git = "https://github.com/razedproduction/pragma.component-runtime", rev = "a19f57a765333dd7c86aaf60fdbdef1444de2e03", version = "=0.2.0", default-features = false, features = ["transform"] }
+# The runtime 0.3.0 (slice E3): App, modules, ControlEvent, RuntimeReport, transforms, and the
+# type registry with field access (runtime DECISIONS #50). Pinned to the E3 branch head until it
+# merges (DECISIONS.md #13).
+pragma_runtime = { git = "https://github.com/razedproduction/pragma.component-runtime", rev = "2cec9480785a3f54efe35abc3e9e6ac6ba88e7af", version = "=0.3.0", default-features = false, features = ["transform"] }
 # The math of the ecosystem: Vec3, Quat, Mat4, Ray, Aabb, Plane (one revision in the whole tree,
 # the one the runtime pins).
 pragma_math = { git = "https://github.com/razedproduction/pragma.component-math", rev = "e0c633d022cf67d50edce38ee363773b3187c8c0", version = "0.3.0" }
-# The UI with slices U1–U4: the immediate facade and the widgets (engine DECISIONS #4).
-pragma_ui = { git = "https://github.com/razedproduction/pragma.component-ui", rev = "a93b965e65cd51e1a5eb047ceffb7164a154e457", version = "=0.0.1" }
+# The UI with slices U1–U5: the immediate facade, the widgets, the tree, virtualized lists,
+# menus, the property grid (`Inspect`), docking and viewport nodes (engine DECISIONS #4). Pinned
+# to the U5 branch head until it merges (DECISIONS.md #13).
+pragma_ui = { git = "https://github.com/razedproduction/pragma.component-ui", rev = "b6e4ebb380b07d803f4e9d1205e292ce1d40bc78", version = "=0.0.1" }
 
 # External - pure Rust only (deny.toml).
 thiserror = "2.0.21"
