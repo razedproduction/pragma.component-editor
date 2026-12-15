@@ -20,7 +20,7 @@ struct Item {
     entity: Entity,
     world: Mat4,
     half: Vec3,
-    color: [u8; 3],
+    color: Vec3,
 }
 
 /// The software viewport.
@@ -68,7 +68,7 @@ impl SoftViewport {
                     self.items.push(Item {
                         entity,
                         world: g.to_mat4(),
-                        half: s.half,
+                        half: s.half_extents,
                         color: s.color,
                     });
                 }
@@ -218,7 +218,7 @@ impl SoftViewport {
             let nw = m * Vec4::new(n[0], n[1], n[2], 0.0);
             let nw = Vec3::new(nw.x, nw.y, nw.z).normalize_or(Vec3::Y);
             let lit = 0.35 + 0.65 * nw.dot(light).max(0.0);
-            let c = base.map(|v| (f32::from(v) / 255.0 * lit).min(1.0));
+            let c = [base.x, base.y, base.z].map(|v| (v * lit).clamp(0.0, 1.0));
             let pts = q.map(|c| corner(c[0], c[1], c[2]));
             let clip = pts.map(|p| vp * Vec4::new(p.x, p.y, p.z, 1.0));
             self.triangle([clip[0], clip[1], clip[2]], c, id);

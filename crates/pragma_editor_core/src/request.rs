@@ -3,7 +3,9 @@
 
 use pragma_ecs::Entity;
 
-use crate::{FieldValue, GizmoMode, GizmoSpace, SelectMode, Snap};
+use pragma_runtime::reflect::Value;
+
+use crate::{GizmoMode, GizmoSpace, SelectMode, Snap};
 
 /// A request to the editor.
 ///
@@ -28,12 +30,12 @@ pub enum EditorRequest {
     SetField {
         /// The entity.
         entity: Entity,
-        /// The component's stable name.
+        /// The component's stable name (`"pragma.Transform"`).
         component: String,
-        /// The field.
-        field: String,
+        /// The field path (`"translation"`, `"a.b[2].c"`; `""` for the whole component).
+        path: String,
         /// The value.
-        value: FieldValue,
+        value: Value,
     },
     /// Open a command group: the following edits undo as one step (a drag begins).
     BeginEdit(String),

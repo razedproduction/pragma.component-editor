@@ -8,8 +8,8 @@ construction: everything here runs and is tested without a GPU (DECISIONS #6).
 
 | Layer | Crate | Contents |
 |---|---|---|
-| 0 | `pragma_editor_core` | `Selection`; `EditorCommand`, `SetField`, `CommandGroup`, `CommandStack`; `ComponentAccess`, `Inspectors`, `FieldValue`; `PlayControl`; the viewport contract (`ViewportHost`, `CameraView`, `Overlay`); `EditorCamera`; `Gizmo`; `LogBuffer` / `LogLayer`; `StatsHistory`; `EditorRequest` |
-| 1 | `pragma_editor_panels` | hierarchy, inspector, log, stats, toolbar, viewport panels on `pragma_ui`'s immediate facade; `DockLayout` and `dock` |
+| 0 | `pragma_editor_core` | `Selection`; `EditorCommand`, `SetField`, `CommandGroup`, `CommandStack`; `read_field` / `write_field` over the runtime's `TypeRegistry`; `PlayControl`; the viewport contract (`ViewportHost`, `CameraView`, `Overlay`); `EditorCamera`; `Gizmo`; `LogBuffer` / `LogLayer`; `StatsHistory`; `EditorRequest` |
+| 1 | `pragma_editor_panels` | the tree hierarchy, the registry inspector (`inspect_entity`: type registry → `Inspect`), the log list, stats, menu bar and toolbar, the scene view node; the default docks and `dock` |
 | 2 | `pragma_editor` | `Editor` (input routing, the sync point, the viewport frame), `EditorModule` for a runtime `App`, the prelude; the `editor_demo` example |
 
 Dependencies: `pragma_runtime` (App, modules, `ControlEvent`, `RuntimeReport`, transforms),
@@ -21,17 +21,20 @@ Never the renderer (DECISIONS #2, #3).
 ```text
 runner input ──► Editor::handle_input(events, &ui, &world, host, dt)
                    shortcuts (Ctrl+Z / Ctrl+Y, W / E, F, Esc) unless a text field has focus
-                   viewport pointer: gizmo press/drag/release, click → host.request_pick,
-                   secondary drag → orbit (fly with WASD/QE while held), middle → pan, wheel → dolly
+                   the scene view's events of the last UI frame (viewport pixels):
+                     gizmo press/drag/release, click → host.request_pick,
+                     secondary drag → orbit (fly with WASD/QE while held), middle → pan, wheel → dolly
                    ──► EditorRequest queue
 host.sync(world)  (engine extraction)
 Editor::render_viewport(host, &world)
                    poll picks (a ready pick queues Select / ClearSelection)
                    Overlay = grid + selected entities + gizmo lines
-                   host.render(MAIN, size, camera.view(), &overlay) ──► ViewportTexture ──► UI image
+                   host.render(MAIN, size, camera.view(), &overlay) ──► ViewportTexture
+                   UI bridge: set_external(Editor::VIEWPORT_TEXTURE, texture)
 ui.frame_with(.., |im| editor.ui(im, &world))
-                   dock: toolbar | hierarchy | viewport + log | inspector + stats
-                   panels read the model, queue requests
+                   app root: menu bar | toolbar | docks (hierarchy | scene + log | inspector + stats)
+                   panels read the model and the registry, queue requests;
+                   the scene view node reports its physical size (the next render size) and events
 app.frame(input + editor.take_control_events())
                    editor/stats (First): RuntimeReport → StatsHistory
                    … game systems …
@@ -39,11 +42,22 @@ app.frame(input + editor.take_control_events())
                    transform propagation, extraction
 ```
 
+## Reflection and the inspector (DECISIONS #5, #13)
+
+`SetField { entity, component, path, old, new }` writes a runtime `Value` with
+`TypeRegistry::write_field` and keeps the old value it returns for undo. The inspector builds a
+`PropertyTree` from the entity's writable components (`inspect_entity`): property paths start with
+the component's stable name (`pragma.Transform.translation`). Vectors and colors come from the
+`math.*` types and `#[reflect(color)]`, ranges, steps and units from field metadata, `math.Quat`
+is edited as Euler degrees. The grid never writes: its edits become `SetField` requests, a drag's
+previews inside one edit group. A write the registry refuses (read-only, out of range, wrong
+type) is logged and shown on its row.
+
 ## Commands and undo
 
 Every world change is an `EditorCommand` (`apply`, `revert`, `merge`) executed on the
-`CommandStack` (bounded, 256 steps by default). `SetField` sets one field through `Inspectors`; it
-reads the old value on first apply and restores it on undo. Interactions are bracketed by
+`CommandStack` (bounded, 256 steps by default). `SetField` sets one field through the registry; it
+keeps the old value the first write returns and writes it back on undo. Interactions are bracketed by
 `BeginEdit` / `EndEdit`: the group merges consecutive `SetField`s of the same target and is one
 undo step under its label. `CancelEdit` reverts the open group. A command that fails changes
 nothing and is not recorded; a failed undo keeps the step (DECISIONS #4, #12).
@@ -74,6 +88,8 @@ pub trait ViewportHost {
 - `ViewportError`: `ZeroSize`, `UnknownViewport`, `OutOfBounds`, `DeviceLost`, `Backend`.
 
 The engine implements it over the renderer's views on textures and its pick pass (renderer R3).
+The editor shows the texture in a UI `viewport` node on the external texture
+`Editor::VIEWPORT_TEXTURE` (DECISIONS #14).
 `editor_demo` implements it on the CPU (`examples/editor_demo/host.rs`): boxes with a depth and an
 id buffer at 2× supersampling, the outline from the id buffer, picks from the id buffer one frame
 later; the session tests use a ray-cast double.
@@ -94,7 +110,7 @@ exponentially, and focuses on bounds smoothly.
 
 | Contract | Renderer R3 |
 |---|---|
-| `render(.., size, camera, overlay)` | `add_render_texture(w, h)` once, `resize_render_texture` when `size` changes; a camera with `RenderTarget::Texture(id)` and `CameraView::view()` / `projection(size)`; `ViewportTexture(id)` → `UiTexture::Asset(id)` |
+| `render(.., size, camera, overlay)` | `add_render_texture(w, h)` once, `resize_render_texture` when `size` changes (the scene view node's physical size); a camera with `RenderTarget::Texture(id)` and `CameraView::view()` / `projection(size)`; `bridge.set_external(Editor::VIEWPORT_TEXTURE, Some(UiTexture::Asset(id)))` |
 | `overlay.lines` | the renderer's debug lines (`on_top`: no depth test) |
 | `overlay.selected` | `set_outline(0, Outline::new(ids, color))` with `ids = entity.to_bits()` (the last entity primary: a second group with another color), `clear_outline` when empty |
 | `request_pick(x, y)` | `pick(target, x, y)` → `PickRequest`; keep `PickTicket ↔ PickRequest` |

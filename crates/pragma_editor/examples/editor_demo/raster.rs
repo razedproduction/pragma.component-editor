@@ -1,10 +1,10 @@
 //! A software rasterizer for `UiMesh` (taken from pragma.component-ui's `ui_gallery` example):
 //! what a renderer's UI path does, on the CPU, for screenshots without a GPU. Triangles with
-//! per-vertex colors (premultiplied sRGB), one texture per batch and a scissor rectangle; the
-//! top-left fill rule so that triangles sharing an edge never blend it twice.
+//! per-vertex colors (premultiplied sRGB), one texture per batch (atlas, image or an external
+//! texture such as the editor's viewport) and a scissor rectangle.
 
 use pragma_ui::core::mesh::{TextureRef, UiMesh};
-use pragma_ui::core::texture::{TextureFormat, TexturePage, UiTextures};
+use pragma_ui::core::texture::{ExternalTexture, TextureFormat, TexturePage, UiTextures};
 
 /// An RGBA8 image, premultiplied.
 pub struct Canvas {
@@ -59,14 +59,20 @@ fn edge(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
 
-/// Draws a mesh over the canvas.
-pub fn draw(canvas: &mut Canvas, mesh: &UiMesh, textures: &UiTextures<'_>) {
+/// Draws a mesh over the canvas, external textures (viewport nodes) from `externals`.
+pub fn draw_with_externals(
+    canvas: &mut Canvas,
+    mesh: &UiMesh,
+    textures: &UiTextures<'_>,
+    externals: &[(ExternalTexture, &TexturePage)],
+) {
     let v = mesh.vertices();
     let idx = mesh.indices();
     for batch in mesh.batches() {
         let tex: Option<&TexturePage> = match batch.texture {
             TextureRef::Atlas(i) => textures.atlas.get(i as usize),
             TextureRef::Image(id) => textures.images.iter().find(|e| e.id == id).map(|e| &e.page),
+            TextureRef::External(t) => externals.iter().find(|e| e.0 == t).map(|e| e.1),
             _ => None,
         };
         let c = batch.clip;

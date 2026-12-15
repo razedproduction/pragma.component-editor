@@ -28,6 +28,6 @@ ffmpeg -framerate 30 -i target/editor-e3-media/frames/frame_%04d.png -pix_fmt yu
   dependency: the engine implements the viewport contract (DECISIONS #3, #9).
 - Every world change is an `EditorCommand` through the `CommandStack`; panels only queue
   `EditorRequest`s (DECISIONS #4, #12).
-- Field access only through `ComponentAccess` (DECISIONS #5, #8).
+- Field access only through the runtime's `TypeRegistry` (DECISIONS #5, #13); no editor-only reflection.
 - Decisions are appended to `DECISIONS.md`; the changelog follows Keep a Changelog; commits are
   conventional.

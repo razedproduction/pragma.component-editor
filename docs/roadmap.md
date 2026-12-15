@@ -30,12 +30,11 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
       selection), the grid, selection outline through the overlay (the engine's `DebugDraw`)
 - [x] Picking through the contract; translate and rotate gizmos with ray hit tests on
       `pragma_math` types, snapping
-- [x] Hierarchy panel: the tree from `Parent` / `Children`, selection sync (rows until U5's tree)
-- [ ] Inspector panel: the property grid over the type registry, edits as commands — edits as
-      commands done over the `ComponentAccess` seam; the registry adapter and U5's grid next
-- [x] Log panel: `tracing` events with level filters (the virtualized list with U5)
+- [x] Hierarchy panel: the tree from `Parent` / `Children`, selection sync
+- [x] Inspector panel: the property grid over the type registry, edits as commands
+- [x] Log panel: `tracing` events in a virtualized list with level filters
 - [x] Stats panel: frame and phase times from `RuntimeReport`, entity counts
-- [x] Docked layout of the panels (fixed until U5's docking)
+- [x] Docked layout of the panels
 - [x] Tests: undo / redo round trips restore the world hash; panel scripts (direct `Ui` frames;
       `UiTester` later)
 

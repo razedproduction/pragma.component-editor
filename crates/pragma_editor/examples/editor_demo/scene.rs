@@ -3,20 +3,37 @@
 
 use pragma_editor::core::pragma_ecs::{EcsError, Entity, View, World};
 use pragma_editor::core::pragma_runtime::prelude::*;
-use pragma_editor::prelude::*;
+use pragma_editor::core::pragma_runtime::reflect::Reflect;
 use pragma_math::{Quat, Vec3};
 
 /// A box drawn by the demo's viewport host.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Reflect)]
+#[reflect(
+    crate = "pragma_editor::core::pragma_runtime::reflect",
+    name = "demo.Shape"
+)]
 pub struct Shape {
-    pub half: Vec3,
-    pub color: [u8; 3],
+    /// Half the box's size along its local axes.
+    #[reflect(min = 0.01, max = 100.0, step = 0.01, unit = "m")]
+    pub half_extents: Vec3,
+    /// The surface color, linear RGB.
+    #[reflect(color)]
+    pub color: Vec3,
+    /// Drawn in the scene view.
     pub visible: bool,
 }
 
 /// Spins about `+Y` while the simulation runs.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Spin(pub f32);
+#[derive(Debug, Clone, Copy, PartialEq, Reflect)]
+#[reflect(
+    crate = "pragma_editor::core::pragma_runtime::reflect",
+    name = "demo.Spin"
+)]
+pub struct Spin {
+    /// The angular speed.
+    #[reflect(min = -20.0, max = 20.0, step = 0.05, unit = "rad/s")]
+    pub speed: f32,
+}
 
 /// The game: spins every `Spin` in `FixedUpdate`.
 pub struct Game;
@@ -33,7 +50,7 @@ impl Module for Game {
             |mut q: View<(&mut Transform, &Spin)>, fixed: Res<FixedTime>| -> Result<(), EcsError> {
                 let dt = fixed.dt_secs();
                 for (mut t, spin) in q.iter_mut()? {
-                    let r = Quat::from_rotation_y(spin.0 * dt).mul_quat(t.rotation);
+                    let r = Quat::from_rotation_y(spin.speed * dt).mul_quat(t.rotation);
                     t.rotation = r.normalize_or(t.rotation);
                 }
                 Ok(())
@@ -60,16 +77,23 @@ pub struct Scene {
     pub barrel: Entity,
 }
 
-fn shape(half: Vec3, color: [u8; 3]) -> Shape {
+fn shape(half_extents: Vec3, color: [u8; 3]) -> Shape {
+    let c = color.map(|v| f32::from(v) / 255.0);
     Shape {
-        half,
-        color,
+        half_extents,
+        color: Vec3::new(c[0], c[1], c[2]),
         visible: true,
     }
 }
 
 /// Spawns the scene.
 pub fn spawn(world: &mut World) -> Result<Scene, Box<dyn std::error::Error>> {
+    // The game registers its components: the inspector, the field commands and scenes see them
+    // through the registry.
+    TypeRegistry::update(world, |r| {
+        r.register_component::<Shape>()?;
+        r.register_component::<Spin>()
+    })?;
     let crate_box = world.spawn_bundle((
         Name::new("Crate"),
         Transform::from_xyz(0.0, 0.5, 0.5),
@@ -94,7 +118,7 @@ pub fn spawn(world: &mut World) -> Result<Scene, Box<dyn std::error::Error>> {
         Transform::from_xyz(3.0, 1.2, -1.5),
         GlobalTransform::IDENTITY,
         shape(Vec3::new(1.1, 0.07, 0.22), [0x4a, 0xc0, 0xb0]),
-        Spin(2.4),
+        Spin { speed: 2.4 },
     ))?;
     let hub = world.spawn_bundle((
         Name::new("Fan hub"),
@@ -122,61 +146,10 @@ pub fn spawn(world: &mut World) -> Result<Scene, Box<dyn std::error::Error>> {
     })
 }
 
-/// The inspector's view of `Shape`: the game registers its own components.
-pub struct ShapeAccess;
-
-const SHAPE_FIELDS: &[FieldInfo] = &[
-    FieldInfo::new("half_extents", FieldKind::Vec3).with_speed(0.01),
-    FieldInfo::new("visible", FieldKind::Bool),
-];
-
-impl ComponentAccess for ShapeAccess {
-    fn name(&self) -> &'static str {
-        "shape"
-    }
-
-    fn fields(&self) -> &'static [FieldInfo] {
-        SHAPE_FIELDS
-    }
-
-    fn present(&self, world: &World, entity: Entity) -> bool {
-        world.get::<Shape>(entity).is_some()
-    }
-
-    fn get(&self, world: &World, entity: Entity, field: &str) -> Result<FieldValue, EditorError> {
-        let s = world
-            .get::<Shape>(entity)
-            .ok_or(EditorError::MissingEntity(entity))?;
-        match field {
-            "half_extents" => Ok(FieldValue::Vec3(s.half)),
-            "visible" => Ok(FieldValue::Bool(s.visible)),
-            _ => Err(EditorError::UnknownComponent(field.into())),
-        }
-    }
-
-    fn set(
-        &self,
-        world: &mut World,
-        entity: Entity,
-        field: &str,
-        value: &FieldValue,
-    ) -> Result<(), EditorError> {
-        let s = world
-            .get_mut::<Shape>(entity)
-            .ok_or(EditorError::MissingEntity(entity))?;
-        match (field, value) {
-            ("half_extents", FieldValue::Vec3(v)) if v.is_finite() => s.half = v.abs(),
-            ("visible", FieldValue::Bool(b)) => s.visible = *b,
-            _ => return Err(EditorError::UnknownComponent(field.into())),
-        }
-        Ok(())
-    }
-}
-
 /// The world bounds of a `Shape` (what the engine gets from its meshes).
 pub fn shape_bounds(world: &World, entity: Entity) -> Option<pragma_math::Aabb> {
     let s = world.get::<Shape>(entity)?;
     let g = world.get::<GlobalTransform>(entity)?;
-    let local = pragma_math::Aabb::from_center_half_extents(Vec3::ZERO, s.half);
+    let local = pragma_math::Aabb::from_center_half_extents(Vec3::ZERO, s.half_extents);
     Some(local.transform(g.affine()))
 }

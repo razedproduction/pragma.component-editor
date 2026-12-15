@@ -7,8 +7,8 @@ use pragma_ecs::Entity;
 /// ```
 /// use pragma_editor_core::EditorError;
 ///
-/// let e = EditorError::UnknownComponent("physics.body".into());
-/// assert!(e.to_string().contains("physics.body"));
+/// let e = EditorError::Reflect("unknown type `physics.Body`".into());
+/// assert!(e.to_string().contains("physics.Body"));
 /// ```
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -16,35 +16,10 @@ pub enum EditorError {
     /// The entity is not in the world (despawned since it was selected or recorded).
     #[error("entity {0:?} is not in the world")]
     MissingEntity(Entity),
-    /// The entity has no such component.
-    #[error("entity {entity:?} has no component `{component}`")]
-    MissingComponent {
-        /// The entity.
-        entity: Entity,
-        /// The component's stable name.
-        component: String,
-    },
-    /// No accessor is registered under this component name.
-    #[error("no accessor for component `{0}`")]
-    UnknownComponent(String),
-    /// The component has no such field.
-    #[error("component `{component}` has no field `{field}`")]
-    UnknownField {
-        /// The component's stable name.
-        component: String,
-        /// The field.
-        field: String,
-    },
-    /// The value's kind does not match the field's.
-    #[error("field `{field}` takes {expected}, got {found}")]
-    TypeMismatch {
-        /// The field.
-        field: String,
-        /// The kind the field takes.
-        expected: &'static str,
-        /// The kind that was given.
-        found: &'static str,
-    },
+    /// The type registry refused: an unknown component or path, a missing component, a
+    /// read-only field, a value out of range or of the wrong type.
+    #[error("reflect: {0}")]
+    Reflect(String),
     /// The value is not acceptable for the field (NaN, a zero scale, an empty name).
     #[error("field `{field}`: {reason}")]
     InvalidValue {
