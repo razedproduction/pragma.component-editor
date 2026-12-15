@@ -18,7 +18,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
   `Editor::VIEWPORT_TEXTURE` whose events drive the tools. Removed: `DockLayout` of this crate
   (the UI's is used), `Editor::set_window`, `Editor::set_viewport_image`.
 - Dependencies: `pragma_runtime` 0.3.0 (the merge of runtime PR #6, `44ad247`), `pragma_ui` with U5
-  (the U5 head `b6e4ebb`; moves to its merge commit when it merges).
+  (the merge of ui PR #5, `d565486`).
 - `editor_demo`: the game's components derive `Reflect` and register with the registry; the
   inspector edits them (ranges, units, a color); the scene view is an external texture.
 

@@ -32,9 +32,9 @@ pragma_runtime = { git = "https://github.com/razedproduction/pragma.component-ru
 # the one the runtime pins).
 pragma_math = { git = "https://github.com/razedproduction/pragma.component-math", rev = "e0c633d022cf67d50edce38ee363773b3187c8c0", version = "0.3.0" }
 # The UI with slices U1–U5: the immediate facade, the widgets, the tree, virtualized lists,
-# menus, the property grid (`Inspect`), docking and viewport nodes (engine DECISIONS #4). Pinned
-# to the U5 branch head until it merges (DECISIONS.md #13).
-pragma_ui = { git = "https://github.com/razedproduction/pragma.component-ui", rev = "b6e4ebb380b07d803f4e9d1205e292ce1d40bc78", version = "=0.0.1" }
+# menus, the property grid (`Inspect`), docking and viewport nodes (engine DECISIONS #4): the
+# merge of ui PR #5 (DECISIONS.md #13).
+pragma_ui = { git = "https://github.com/razedproduction/pragma.component-ui", rev = "d565486a703b6dfaea73ec065ac5642007610cbf", version = "=0.0.1" }
 
 # External - pure Rust only (deny.toml).
 thiserror = "2.0.21"
