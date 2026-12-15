@@ -11,21 +11,21 @@ use std::collections::VecDeque;
 
 use pragma_ecs::{Entity, World};
 
-use crate::{EditorError, FieldValue, Inspectors};
+use pragma_runtime::reflect::Value;
 
-/// What a command works on: the world, and the field accessors.
+use crate::{EditorError, describe, write_field};
+
+/// What a command works on: the world (its `TypeRegistry` resource gives field access).
 #[derive(Debug)]
 pub struct CommandCx<'a> {
     /// The edited world.
     pub world: &'a mut World,
-    /// The component accessors.
-    pub inspectors: &'a Inspectors,
 }
 
 impl<'a> CommandCx<'a> {
     /// A context.
-    pub fn new(world: &'a mut World, inspectors: &'a Inspectors) -> Self {
-        Self { world, inspectors }
+    pub fn new(world: &'a mut World) -> Self {
+        Self { world }
     }
 }
 
@@ -36,7 +36,7 @@ impl<'a> CommandCx<'a> {
 ///
 /// ```
 /// use std::any::Any;
-/// use pragma_editor_core::{CommandCx, CommandStack, EditorCommand, EditorError, Inspectors};
+/// use pragma_editor_core::{CommandCx, CommandStack, EditorCommand, EditorError};
 /// use pragma_ecs::World;
 ///
 /// #[derive(Debug)]
@@ -58,11 +58,10 @@ impl<'a> CommandCx<'a> {
 ///
 /// let mut world = World::new();
 /// world.insert_resource(Counter(0));
-/// let inspectors = Inspectors::new();
 /// let mut stack = CommandStack::new(100);
-/// stack.execute(Box::new(Bump), &mut CommandCx::new(&mut world, &inspectors))?;
+/// stack.execute(Box::new(Bump), &mut CommandCx::new(&mut world))?;
 /// assert_eq!(world.resource::<Counter>().map(|c| c.0), Some(1));
-/// stack.undo(&mut CommandCx::new(&mut world, &inspectors))?;
+/// stack.undo(&mut CommandCx::new(&mut world))?;
 /// assert_eq!(world.resource::<Counter>().map(|c| c.0), Some(0));
 /// # Ok::<(), EditorError>(())
 /// ```
@@ -103,27 +102,27 @@ impl core::fmt::Debug for dyn EditorCommand {
     }
 }
 
-/// Sets one field of one component of one entity through the [`Inspectors`]: the old value is
-/// read when the command first applies, and restored on undo.
+/// Sets one field of one component of one entity through the runtime's type registry: the
+/// registry returns the old value when the command first applies, and undo writes it back.
 ///
 /// Consecutive `SetField`s of the same field in a group merge: the first one's old value, the last
 /// one's new value.
 ///
 /// ```
-/// use pragma_editor_core::{CommandCx, CommandStack, FieldValue, Inspectors, SetField};
+/// use pragma_editor_core::{CommandCx, CommandStack, SetField, TRANSFORM, vec3_value};
+/// use pragma_editor_core::pragma_runtime::prelude::{Transform, TypeRegistry};
 /// use pragma_ecs::World;
 /// use pragma_math::Vec3;
-/// use pragma_runtime::prelude::Transform;
 ///
 /// let mut world = World::new();
+/// TypeRegistry::update(&mut world, |r| r.register_component::<Transform>())?;
 /// let e = world.spawn_bundle((Transform::IDENTITY,))?;
-/// let inspectors = Inspectors::with_builtins();
 /// let mut stack = CommandStack::new(100);
-/// let mut cx = CommandCx::new(&mut world, &inspectors);
+/// let mut cx = CommandCx::new(&mut world);
 /// stack.begin_group("Move")?;
 /// for x in 1..=10 {
-///     let v = FieldValue::Vec3(Vec3::new(x as f32, 0.0, 0.0));
-///     stack.execute(Box::new(SetField::new(e, "transform", "translation", v)), &mut cx)?;
+///     let v = vec3_value(Vec3::new(x as f32, 0.0, 0.0));
+///     stack.execute(Box::new(SetField::new(e, TRANSFORM, "translation", v)), &mut cx)?;
 /// }
 /// stack.end_group()?;
 /// assert_eq!(stack.undo_len(), 1);
@@ -135,24 +134,25 @@ impl core::fmt::Debug for dyn EditorCommand {
 pub struct SetField {
     entity: Entity,
     component: String,
-    field: String,
-    old: Option<FieldValue>,
-    new: FieldValue,
+    path: String,
+    old: Option<Value>,
+    new: Value,
 }
 
 impl SetField {
-    /// Sets `component.field` of `entity` to `value`.
+    /// Sets the field at `path` (`""` for the whole component) of `component` (its stable name)
+    /// of `entity` to `value`.
     #[must_use]
     pub fn new(
         entity: Entity,
         component: impl Into<String>,
-        field: impl Into<String>,
-        value: FieldValue,
+        path: impl Into<String>,
+        value: Value,
     ) -> Self {
         Self {
             entity,
             component: component.into(),
-            field: field.into(),
+            path: path.into(),
             old: None,
             new: value,
         }
@@ -170,57 +170,61 @@ impl SetField {
         &self.component
     }
 
-    /// The field.
+    /// The field path.
     #[must_use]
-    pub fn field(&self) -> &str {
-        &self.field
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     /// The value before the first apply (`None` until then).
     #[must_use]
-    pub fn old(&self) -> Option<&FieldValue> {
+    pub fn old(&self) -> Option<&Value> {
         self.old.as_ref()
     }
 
     /// The value set.
     #[must_use]
-    pub fn new_value(&self) -> &FieldValue {
+    pub fn new_value(&self) -> &Value {
         &self.new
     }
 
+    /// `component.path`, or the component alone for the whole component.
+    #[must_use]
+    pub fn target(&self) -> String {
+        if self.path.is_empty() {
+            self.component.clone()
+        } else {
+            format!("{}.{}", self.component, self.path)
+        }
+    }
+
     fn same_target(&self, other: &Self) -> bool {
-        self.entity == other.entity
-            && self.component == other.component
-            && self.field == other.field
+        self.entity == other.entity && self.component == other.component && self.path == other.path
     }
 }
 
 impl EditorCommand for SetField {
     fn label(&self) -> String {
-        format!("Set {}.{}", self.component, self.field)
+        format!("Set {} = {}", self.target(), describe(&self.new))
     }
 
     fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        let current =
-            cx.inspectors
-                .get_field(cx.world, self.entity, &self.component, &self.field)?;
-        cx.inspectors.set_field(
+        let old = write_field(
             cx.world,
             self.entity,
             &self.component,
-            &self.field,
+            &self.path,
             &self.new,
         )?;
         if self.old.is_none() {
-            self.old = Some(current);
+            self.old = Some(old);
         }
         Ok(())
     }
 
     fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
         let old = self.old.as_ref().ok_or(EditorError::NothingTo("revert"))?;
-        cx.inspectors
-            .set_field(cx.world, self.entity, &self.component, &self.field, old)
+        write_field(cx.world, self.entity, &self.component, &self.path, old).map(|_| ())
     }
 
     fn merge(&mut self, next: &dyn EditorCommand) -> bool {
@@ -509,12 +513,17 @@ impl CommandStack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Name, from_euler_degrees};
+    use crate::{NAME, TRANSFORM, from_euler_degrees, quat_value, vec3_value};
     use pragma_math::Vec3;
-    use pragma_runtime::prelude::Transform;
+    use pragma_runtime::prelude::{Name, Transform, TypeRegistry};
 
     fn world() -> (World, Vec<Entity>) {
         let mut w = World::new();
+        TypeRegistry::update(&mut w, |r| {
+            r.register_component::<Transform>()?;
+            r.register_component::<Name>()
+        })
+        .unwrap();
         let es = (0..3)
             .map(|i| {
                 w.spawn_bundle((
@@ -533,38 +542,37 @@ mod tests {
             .collect()
     }
 
-    fn set(e: Entity, c: &str, f: &str, v: FieldValue) -> Box<dyn EditorCommand> {
+    fn set(e: Entity, c: &str, f: &str, v: Value) -> Box<dyn EditorCommand> {
         Box::new(SetField::new(e, c, f, v))
+    }
+
+    fn text(s: &str) -> Value {
+        Value::String(s.into())
     }
 
     #[test]
     fn undo_redo_round_trip_restores_world() {
         let (mut w, es) = world();
-        let i = Inspectors::with_builtins();
         let mut s = CommandStack::new(64);
         let start = snapshot(&w, &es);
         let mut states = vec![start.clone()];
-        let mut cx = CommandCx::new(&mut w, &i);
+        let mut cx = CommandCx::new(&mut w);
         let edits = [
             set(
                 es[0],
-                "transform",
+                TRANSFORM,
                 "translation",
-                FieldValue::Vec3(Vec3::new(5.0, 1.0, 0.0)),
+                vec3_value(Vec3::new(5.0, 1.0, 0.0)),
             ),
-            set(es[1], "name", "name", FieldValue::Text("Crate".into())),
+            set(es[1], NAME, "", text("Crate")),
             set(
                 es[2],
-                "transform",
+                TRANSFORM,
                 "rotation",
-                FieldValue::Quat(from_euler_degrees([45.0, 0.0, 0.0])),
+                quat_value(from_euler_degrees([45.0, 0.0, 0.0])),
             ),
-            set(
-                es[0],
-                "transform",
-                "scale",
-                FieldValue::Vec3(Vec3::splat(2.0)),
-            ),
+            set(es[0], TRANSFORM, "scale", vec3_value(Vec3::splat(2.0))),
+            set(es[1], TRANSFORM, "translation.y", Value::F32(4.0)),
         ];
         for e in edits {
             s.execute(e, &mut cx).unwrap();
@@ -591,11 +599,15 @@ mod tests {
     #[test]
     fn failed_command_is_not_recorded() {
         let (mut w, es) = world();
-        let i = Inspectors::with_builtins();
         let mut s = CommandStack::new(64);
-        let mut cx = CommandCx::new(&mut w, &i);
-        let bad = set(es[0], "transform", "scale", FieldValue::Vec3(Vec3::ZERO));
+        let mut cx = CommandCx::new(&mut w);
+        let bad = set(es[0], TRANSFORM, "scale", vec3_value(Vec3::ZERO));
         assert!(s.execute(bad, &mut cx).is_err());
+        let unknown = set(es[0], "physics.Body", "mass", Value::F32(1.0));
+        assert!(matches!(
+            s.execute(unknown, &mut cx),
+            Err(EditorError::Reflect(_))
+        ));
         assert_eq!(s.undo_len(), 0);
         assert_eq!(s.revision(), 0);
     }
@@ -603,18 +615,17 @@ mod tests {
     #[test]
     fn group_merges_a_drag_into_one_step() {
         let (mut w, es) = world();
-        let i = Inspectors::with_builtins();
         let mut s = CommandStack::new(64);
         let before = snapshot(&w, &es);
-        let mut cx = CommandCx::new(&mut w, &i);
+        let mut cx = CommandCx::new(&mut w);
         s.begin_group("Move").unwrap();
         assert!(s.begin_group("again").is_err());
         for k in 0..20 {
-            let v = FieldValue::Vec3(Vec3::new(k as f32 * 0.1, 0.0, 0.0));
-            s.execute(set(es[0], "transform", "translation", v), &mut cx)
+            let v = vec3_value(Vec3::new(k as f32 * 0.1, 0.0, 0.0));
+            s.execute(set(es[0], TRANSFORM, "translation", v), &mut cx)
                 .unwrap();
-            let v = FieldValue::Vec3(Vec3::new(0.0, k as f32 * 0.1, 0.0));
-            s.execute(set(es[1], "transform", "translation", v), &mut cx)
+            let v = vec3_value(Vec3::new(0.0, k as f32 * 0.1, 0.0));
+            s.execute(set(es[1], TRANSFORM, "translation", v), &mut cx)
                 .unwrap();
         }
         s.end_group().unwrap();
@@ -630,16 +641,15 @@ mod tests {
     #[test]
     fn merged_group_keeps_its_label_and_empty_group_is_nothing() {
         let (mut w, es) = world();
-        let i = Inspectors::with_builtins();
         let mut s = CommandStack::new(64);
-        let mut cx = CommandCx::new(&mut w, &i);
+        let mut cx = CommandCx::new(&mut w);
         s.begin_group("Nothing").unwrap();
         s.end_group().unwrap();
         assert_eq!(s.undo_len(), 0);
         s.begin_group("Drag").unwrap();
         for k in 0..5 {
-            let v = FieldValue::Vec3(Vec3::splat(k as f32 + 1.0));
-            s.execute(set(es[0], "transform", "scale", v), &mut cx)
+            let v = vec3_value(Vec3::splat(k as f32 + 1.0));
+            s.execute(set(es[0], TRANSFORM, "scale", v), &mut cx)
                 .unwrap();
         }
         s.end_group().unwrap();
@@ -657,14 +667,13 @@ mod tests {
     #[test]
     fn cancel_group_reverts() {
         let (mut w, es) = world();
-        let i = Inspectors::with_builtins();
         let mut s = CommandStack::new(64);
         let before = snapshot(&w, &es);
-        let mut cx = CommandCx::new(&mut w, &i);
+        let mut cx = CommandCx::new(&mut w);
         s.begin_group("Move").unwrap();
         for k in 0..3 {
-            let v = FieldValue::Vec3(Vec3::splat(k as f32 + 3.0));
-            s.execute(set(es[2], "transform", "translation", v), &mut cx)
+            let v = vec3_value(Vec3::splat(k as f32 + 3.0));
+            s.execute(set(es[2], TRANSFORM, "translation", v), &mut cx)
                 .unwrap();
         }
         s.cancel_group(&mut cx).unwrap();
@@ -675,21 +684,16 @@ mod tests {
     #[test]
     fn execute_clears_redo_and_limit_drops_oldest() {
         let (mut w, es) = world();
-        let i = Inspectors::with_builtins();
         let mut s = CommandStack::new(3);
-        let mut cx = CommandCx::new(&mut w, &i);
+        let mut cx = CommandCx::new(&mut w);
         for k in 0..5 {
-            let v = FieldValue::Text(format!("n{k}"));
-            s.execute(set(es[0], "name", "name", v), &mut cx).unwrap();
+            s.execute(set(es[0], NAME, "", text(&format!("n{k}"))), &mut cx)
+                .unwrap();
         }
         assert_eq!(s.undo_len(), 3);
         s.undo(&mut cx).unwrap();
         assert_eq!(s.redo_len(), 1);
-        s.execute(
-            set(es[0], "name", "name", FieldValue::Text("x".into())),
-            &mut cx,
-        )
-        .unwrap();
+        s.execute(set(es[0], NAME, "", text("x")), &mut cx).unwrap();
         assert_eq!(s.redo_len(), 0);
         s.undo(&mut cx).unwrap();
         s.undo(&mut cx).unwrap();
@@ -701,18 +705,13 @@ mod tests {
     #[test]
     fn undo_of_a_despawned_entity_fails_and_keeps_the_step() {
         let (mut w, es) = world();
-        let i = Inspectors::with_builtins();
         let mut s = CommandStack::new(8);
         {
-            let mut cx = CommandCx::new(&mut w, &i);
-            s.execute(
-                set(es[0], "name", "name", FieldValue::Text("a".into())),
-                &mut cx,
-            )
-            .unwrap();
+            let mut cx = CommandCx::new(&mut w);
+            s.execute(set(es[0], NAME, "", text("a")), &mut cx).unwrap();
         }
         w.despawn(es[0]).unwrap();
-        let mut cx = CommandCx::new(&mut w, &i);
+        let mut cx = CommandCx::new(&mut w);
         assert!(matches!(
             s.undo(&mut cx),
             Err(EditorError::MissingEntity(_))

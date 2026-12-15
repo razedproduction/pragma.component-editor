@@ -2,8 +2,9 @@
 //!
 //! - [`Selection`]: one or many entities, the primary one last, change notifications.
 //! - [`CommandStack`] of [`EditorCommand`]s: apply, revert, merge; groups for drags; bounded
-//!   undo / redo (DECISIONS.md #4). [`SetField`] edits a field through [`Inspectors`], the
-//!   field access the inspector shares (DECISIONS.md #5, #8).
+//!   undo / redo (DECISIONS.md #4). [`SetField`] edits a field through the runtime's
+//!   `TypeRegistry` ([`read_field`], [`write_field`]), the reflection the inspector and scenes
+//!   share (DECISIONS.md #5, #13).
 //! - [`PlayControl`]: play, pause, step and time scale as the runtime's `ControlEvent`s.
 //! - The viewport contract [`ViewportHost`] the engine implements, and [`CameraView`]
 //!   (DECISIONS.md #3, #9).
@@ -16,46 +17,46 @@
 //! use pragma_editor_core::*;
 //! use pragma_ecs::World;
 //! use pragma_math::Vec3;
-//! use pragma_runtime::prelude::Transform;
+//! use pragma_runtime::prelude::{Name, Transform, TypeRegistry};
 //!
 //! let mut world = World::new();
+//! TypeRegistry::update(&mut world, |r| r.register_component::<Transform>())?;
 //! let crate_box = world.spawn_bundle((Name::new("Crate"), Transform::IDENTITY))?;
-//! let inspectors = Inspectors::with_builtins();
 //! let mut selection = Selection::new();
 //! let mut history = CommandStack::default();
 //!
 //! selection.select(crate_box, SelectMode::Replace);
-//! let mut cx = CommandCx::new(&mut world, &inspectors);
-//! let moved = FieldValue::Vec3(Vec3::new(2.0, 0.0, 0.0));
-//! history.execute(Box::new(SetField::new(crate_box, "transform", "translation", moved)), &mut cx)?;
+//! let mut cx = CommandCx::new(&mut world);
+//! let moved = vec3_value(Vec3::new(2.0, 0.0, 0.0));
+//! history.execute(Box::new(SetField::new(crate_box, TRANSFORM, "translation", moved)), &mut cx)?;
 //! history.undo(&mut cx)?;
 //! assert_eq!(world.get::<Transform>(crate_box), Some(&Transform::IDENTITY));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 #![forbid(unsafe_code)]
 
-mod access;
 mod camera;
 mod command;
 mod error;
 mod gizmo;
 mod log;
 mod play;
+mod reflect;
 mod request;
 mod selection;
 mod stats;
 mod viewport;
 
-pub use access::{
-    ComponentAccess, FieldInfo, FieldKind, FieldValue, Inspectors, NAME_FIELDS, Name, NameAccess,
-    TRANSFORM_FIELDS, TransformAccess, euler_degrees, from_euler_degrees,
-};
 pub use camera::{EditorCamera, FlyInput};
 pub use command::{CommandCx, CommandGroup, CommandStack, EditorCommand, SetField};
 pub use error::EditorError;
 pub use gizmo::{Gizmo, GizmoAxis, GizmoDelta, GizmoFrame, GizmoMode, GizmoSpace, Snap};
 pub use log::{LogBuffer, LogFilter, LogLayer, LogLevel, LogRecord};
 pub use play::{PlayControl, PlayState};
+pub use reflect::{
+    NAME, TRANSFORM, describe, euler_degrees, from_euler_degrees, quat_value, read_field,
+    value_quat, value_vec3, vec3_value, write_field,
+};
 pub use request::EditorRequest;
 pub use selection::{SelectMode, Selection, SelectionChange};
 pub use stats::{FrameStats, StatsHistory};
