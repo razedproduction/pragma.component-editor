@@ -1,0 +1,25 @@
+# Workspace layers. A crate may depend only on crates of a strictly lower layer.
+# Exceptions go into [allow], each with an entry in DECISIONS.md.
+# Checked by: python tools/audit_workspace.py .
+#
+# pragma_core, pragma_ecs (crates.io), pragma_runtime, pragma_math and pragma_ui (git, pinned)
+# sit below every layer here (DECISIONS.md #2, #7). The renderer is never a dependency: the
+# engine implements the viewport contract (DECISIONS.md #3, #9).
+
+# Crates where unsafe is allowed. None.
+unsafe_allowed = []
+
+[crates]
+pragma_editor_core   = 0   # the model: selection, commands and undo, field access, play control, the viewport contract, camera, gizmos, log buffer, stats
+pragma_editor_panels = 1   # the panels on the UI's immediate facade and the default docked layout
+pragma_editor        = 2   # facade: Editor (input routing, the sync point, the viewport), EditorModule, prelude
+
+[allow]
+
+# The `unsafe` budget: the exact number of occurrences of the keyword in a file's code and the
+# decisions that allowed them. Growth only with a new entry in DECISIONS.md.
+[unsafe_budget]
+
+# Deliberately accepted exceptions to the "no C/C++" rule.
+[purity.accepted]
+generator = "via pragma_core -> pragma_sync -> loom, only under cfg(loom) (pragma.core DECISIONS #7, #12); never reaches users' binaries"

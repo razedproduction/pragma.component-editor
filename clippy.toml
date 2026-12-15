@@ -1,0 +1,16 @@
+msrv = "1.88"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# The operators of pragma_math's float types cannot panic or overflow (IEEE 754; pragma_math
+# DECISIONS #14).
+arithmetic-side-effects-allowed = [
+    "pragma_math::Vec2",
+    "pragma_math::Vec3",
+    "pragma_math::Vec4",
+    "pragma_math::Quat",
+    "pragma_math::Mat4",
+    "pragma_math::Affine3",
+]
