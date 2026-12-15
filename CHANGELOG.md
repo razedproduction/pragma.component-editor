@@ -4,6 +4,24 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Changed
+
+- Reflection through the runtime's type registry (DECISIONS #13): `SetField` writes runtime
+  `Value`s by component name and field path with `TypeRegistry::write_field`; `read_field`,
+  `write_field`, `vec3_value` / `quat_value` and friends; `EditorRequest::SetField` takes a `path`
+  and a `Value`; `EditorError::Reflect`. Removed: `ComponentAccess`, `Inspectors`, `FieldValue`,
+  `FieldInfo`, `FieldKind`, the built-in accessors and the editor's `Name` (the runtime's is used).
+- The panels on UI slice U5 (DECISIONS #14): the hierarchy as a tree view, the inspector as a
+  property grid over the registry (`inspect_entity`, `InspectorModel::write_for`, refused writes
+  shown on their rows), the log as a virtualized list that follows the end, docks with splits and
+  tabs, a menu bar (Edit, View, Play, Gizmo), the scene view as a viewport node on
+  `Editor::VIEWPORT_TEXTURE` whose events drive the tools. Removed: `DockLayout` of this crate
+  (the UI's is used), `Editor::set_window`, `Editor::set_viewport_image`.
+- Dependencies: `pragma_runtime` 0.3.0 (the E3 head `2cec948`), `pragma_ui` with U5 (the U5 head
+  `b6e4ebb`); both move to their merge commits when they merge.
+- `editor_demo`: the game's components derive `Reflect` and register with the registry; the
+  inspector edits them (ranges, units, a color); the scene view is an external texture.
+
 ### Added
 
 - Workspace and CI (M0): edition 2024, toolchain 1.99.0, MSRV 1.88, strict lints, `cargo deny`,

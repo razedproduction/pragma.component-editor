@@ -14,13 +14,14 @@ It is a **library, not the engine**. The editor program (`pragma-editor`) is ass
 **0.0.1: the editor shell of stage E3 (M1) is in.** Selection, commands with undo / redo,
 play / pause / step, the viewport contract, the viewport camera, translate and rotate gizmos,
 picking, and the hierarchy, inspector, log, stats and toolbar panels in a docked layout, all
-headless. The inspector reaches components through a narrow field-access seam that the runtime's
-type registry implements next (DECISIONS #8). See the [roadmap](docs/roadmap.md).
+headless. The inspector is a property grid over the runtime's type registry, the panels use the
+UI's tree, virtualized lists, menus, docking and viewport node (DECISIONS #13, #14). See the
+[roadmap](docs/roadmap.md).
 
 | Crate | Contents |
 |---|---|
-| `pragma_editor_core` | the model, commands, the viewport contract, camera, gizmos, log buffer |
-| `pragma_editor_panels` | the panels on `pragma_ui`'s immediate facade, the docked layout |
+| `pragma_editor_core` | the model, commands over the type registry, the viewport contract, camera, gizmos, log buffer |
+| `pragma_editor_panels` | the panels on `pragma_ui`'s tool widgets, the registry → `Inspect` adapter, the docks |
 | `pragma_editor` | `Editor`, `EditorModule`, the `editor_demo` example |
 
 ```text
