@@ -15,7 +15,7 @@
 
 use pragma_editor::core::pragma_ecs::{Entity, Query, World};
 use pragma_editor::core::pragma_runtime::prelude::GlobalTransform;
-use pragma_editor::core::pragma_runtime::prelude::{Transform, set_parent};
+use pragma_editor::core::pragma_runtime::prelude::{Name, Transform, TypeRegistry, set_parent};
 use pragma_editor::prelude::*;
 use pragma_editor::{Editor, LOG_TARGET};
 use pragma_math::{Aabb, Vec3};
@@ -144,6 +144,7 @@ fn hash_world(world: &World) -> Vec<(Entity, [u32; 10], Option<String>)> {
 impl Session {
     fn new() -> Self {
         let mut world = World::new();
+        TypeRegistry::update(&mut world, |r| r.register_component::<Transform>()).unwrap();
         let names = ["Crate", "Pillar", "Lamp", "Barrel"];
         let spots = [
             Vec3::new(0.0, 0.5, 0.0),
@@ -166,7 +167,6 @@ impl Session {
             .collect();
         set_parent(&mut world, entities[2], entities[1]).unwrap();
         let mut editor = Editor::new();
-        editor.set_window(WINDOW.width, WINDOW.height, 1.0);
         editor.camera = EditorCamera::new(Vec3::new(0.0, 0.5, 0.0), 30.0, -25.0, 10.0);
         let mut s = Self {
             world,
@@ -177,9 +177,10 @@ impl Session {
             frame: 0,
             entities,
         };
-        // Two frames lay the panels out.
-        s.step(&[]);
-        s.step(&[]);
+        // Frames lay the panels out and size the viewport.
+        for _ in 0..3 {
+            s.step(&[]);
+        }
         s
     }
 
@@ -236,16 +237,47 @@ impl Session {
         self.step(&[]);
     }
 
+    fn viewport_rect(&self) -> Rect {
+        self.editor
+            .nodes()
+            .viewport
+            .as_ref()
+            .expect("scene view")
+            .rect
+    }
+
     /// A world point in UI coordinates.
     fn to_ui(&self, p: Vec3) -> Vec2 {
-        let r = self.rect(self.editor.nodes().viewport);
-        let (x, y, _) = self
-            .editor
-            .camera
-            .view()
-            .project(self.editor.viewport_size(), p)
-            .unwrap();
-        Vec2::new(r.min.x + x, r.min.y + y)
+        let r = self.viewport_rect();
+        let size = self.editor.viewport_size();
+        let (x, y, _) = self.editor.camera.view().project(size, p).unwrap();
+        let k = r.width() / size.width as f32;
+        Vec2::new(r.min.x + x * k, r.min.y + y * k)
+    }
+
+    /// The middle-left of a hierarchy row.
+    fn row(&self, e: Entity) -> Vec2 {
+        let (list, _) = self.editor.nodes().tree_list.expect("tree");
+        let list = self.rect(Some(list));
+        let rows = pragma_editor::panels::hierarchy_rows(&self.world);
+        let i = rows.iter().position(|r| r.entity == e).expect("row");
+        let r = self.editor.nodes().tree_row_rect(list, i);
+        Vec2::new(r.min.x + 50.0, r.center().y)
+    }
+
+    /// A point `fx` across the value column of an inspector row.
+    fn field(&self, path: &str, fx: f32) -> Vec2 {
+        let row =
+            self.editor.nodes().field(path).unwrap_or_else(|| {
+                panic!("inspector row {path}: {:?}", self.editor.nodes().fields)
+            });
+        let tree = self.ui.tree();
+        let value = tree
+            .first_child(row)
+            .and_then(|n| tree.next_sibling(n))
+            .expect("value");
+        let r = self.rect(Some(value));
+        Vec2::new(r.min.x + r.width() * fx, r.center().y)
     }
 
     fn translation(&self, i: usize) -> Vec3 {
@@ -259,15 +291,15 @@ impl Session {
 #[test]
 fn hierarchy_click_selects_and_ctrl_click_toggles() {
     let mut s = Session::new();
-    let crate_row = s.rect(s.editor.nodes().row(s.entities[0])).center();
+    let crate_row = s.row(s.entities[0]);
     s.click(crate_row);
     assert_eq!(s.editor.selection.entities(), &[s.entities[0]]);
     // The lamp is a child of the pillar, indented under it.
-    let pillar = s.rect(s.editor.nodes().row(s.entities[1]));
-    let lamp = s.rect(s.editor.nodes().row(s.entities[2]));
-    assert!(lamp.min.y > pillar.min.y);
+    let pillar = s.row(s.entities[1]);
+    let lamp = s.row(s.entities[2]);
+    assert!(lamp.y > pillar.y);
     // Ctrl-click adds through the modifiers the editor saw.
-    let barrel_row = s.rect(s.editor.nodes().row(s.entities[3])).center();
+    let barrel_row = s.row(s.entities[3]);
     s.step(&[KeyEvent::pressed(Key::Character('x'))
         .with_modifiers(Modifiers::CTRL)
         .into()]);
@@ -289,7 +321,7 @@ fn hierarchy_click_selects_and_ctrl_click_toggles() {
 fn gizmo_drag_is_one_undo_step_and_undo_restores_the_world() {
     let mut s = Session::new();
     let before = hash_world(&s.world);
-    s.click(s.rect(s.editor.nodes().row(s.entities[0])).center());
+    s.click(s.row(s.entities[0]));
     let frame = s.editor.gizmo_frame(&s.world).unwrap();
     let from = s.to_ui(frame.origin + Vec3::X * frame.scale * 0.7);
     let to = s.to_ui(frame.origin + Vec3::X * (frame.scale * 0.7 + 1.5));
@@ -312,7 +344,7 @@ fn gizmo_drag_is_one_undo_step_and_undo_restores_the_world() {
 #[test]
 fn rotate_gizmo_and_escape_cancels() {
     let mut s = Session::new();
-    s.click(s.rect(s.editor.nodes().row(s.entities[3])).center());
+    s.click(s.row(s.entities[3]));
     s.key('e', Modifiers::NONE);
     assert_eq!(s.editor.gizmo.mode, GizmoMode::Rotate);
     let before = hash_world(&s.world);
@@ -323,6 +355,8 @@ fn rotate_gizmo_and_escape_cancels() {
     s.step(&[PointerEvent::moved(p0).into()]);
     s.step(&[PointerEvent::pressed(p0, PointerButton::Primary).into()]);
     s.step(&[PointerEvent::moved(p1).into()]);
+    // The scene view's events reach the tools in the next frame.
+    s.step(&[]);
     assert_ne!(hash_world(&s.world), before);
     s.step(&[KeyEvent::pressed(Key::Escape).into()]);
     s.step(&[PointerEvent::released(p1, PointerButton::Primary).into()]);
@@ -334,10 +368,10 @@ fn rotate_gizmo_and_escape_cancels() {
 #[test]
 fn inspector_drag_is_one_step_and_field_names_are_stable() {
     let mut s = Session::new();
-    s.click(s.rect(s.editor.nodes().row(s.entities[0])).center());
-    let y = s
-        .rect(s.editor.nodes().field("transform.translation.Y"))
-        .center();
+    s.click(s.row(s.entities[0]));
+    // The grid lays out its groups' rows a frame after it first shows them.
+    s.step(&[]);
+    let y = s.field("pragma.Transform.translation", 0.5);
     let y0 = s.translation(0).y;
     s.drag(y, Vec2::new(y.x + 40.0, y.y), 8);
     let y1 = s.translation(0).y;
@@ -345,7 +379,7 @@ fn inspector_drag_is_one_step_and_field_names_are_stable() {
     assert_eq!(s.editor.history.undo_len(), 1);
     assert_eq!(
         s.editor.history.undo_label().as_deref(),
-        Some("Edit transform.translation")
+        Some("Edit pragma.Transform.translation")
     );
     s.click(s.rect(s.editor.nodes().button("undo")).center());
     assert_eq!(s.translation(0).y, y0);
@@ -362,14 +396,15 @@ fn viewport_click_picks_asynchronously() {
         PointerEvent::pressed(barrel, PointerButton::Primary).into(),
         PointerEvent::released(barrel, PointerButton::Primary).into(),
     ]);
-    // Requested, not answered yet.
+    // The click reaches the tools in the next frame: requested, not answered yet.
+    s.step(&[]);
     assert_eq!(s.editor.picks_pending(), 1);
     s.step(&[]);
     s.step(&[]);
     assert_eq!(s.editor.picks_pending(), 0);
     assert_eq!(s.editor.selection.primary(), Some(s.entities[3]));
     // A click on the background clears the selection.
-    let sky = s.rect(s.editor.nodes().viewport);
+    let sky = s.viewport_rect();
     let corner = Vec2::new(sky.min.x + 5.0, sky.min.y + 5.0);
     s.click(corner);
     s.step(&[]);
@@ -416,12 +451,21 @@ fn failing_request_is_logged_not_fatal() {
     s.editor.request(EditorRequest::Undo);
     s.editor.request(EditorRequest::SetField {
         entity: s.entities[0],
-        component: "transform".into(),
-        field: "scale".into(),
-        value: FieldValue::Vec3(Vec3::ZERO),
+        component: TRANSFORM.into(),
+        path: "scale".into(),
+        value: pragma_editor::core::vec3_value(Vec3::ZERO),
     });
     s.step(&[]);
     assert_eq!(s.editor.errors(), 2);
+    // The refused write shows on its inspector row.
+    assert!(
+        s.editor
+            .panels
+            .inspector
+            .errors()
+            .iter()
+            .any(|(p, e)| p.to_string() == "pragma.Transform.scale" && e.contains("zero scale"))
+    );
     assert_eq!(log.count(LogLevel::Warn), 2);
     assert_eq!(s.editor.history.undo_len(), 0);
 }
@@ -429,18 +473,19 @@ fn failing_request_is_logged_not_fatal() {
 #[test]
 fn camera_focus_and_wheel() {
     let mut s = Session::new();
-    s.click(s.rect(s.editor.nodes().row(s.entities[3])).center());
+    s.click(s.row(s.entities[3]));
     s.key('f', Modifiers::NONE);
     for _ in 0..30 {
         s.step(&[]);
     }
     assert!((s.editor.camera.target() - s.translation(3)).length() < 1e-3);
     let d = s.editor.camera.distance();
-    let c = s.rect(s.editor.nodes().viewport).center();
+    let c = s.viewport_rect().center();
     s.step(&[pragma_ui::core::input::WheelEvent::new(
         c,
         pragma_ui::core::input::WheelDelta::Lines(Vec2::new(0.0, 2.0)),
     )
     .into()]);
+    s.step(&[]);
     assert!(s.editor.camera.distance() < d);
 }

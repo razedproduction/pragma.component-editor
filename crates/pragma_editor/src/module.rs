@@ -23,7 +23,7 @@ pub struct EditorResource(pub Editor);
 ///
 /// ```
 /// use pragma_editor::{EditorModule, EditorResource};
-/// use pragma_editor::core::{EditorRequest, Name, SelectMode};
+/// use pragma_editor::core::{EditorRequest, SelectMode};
 /// use pragma_editor::core::pragma_runtime::prelude::*;
 ///
 /// let mut app = App::builder(AppConfig::default().with_workers(1))?

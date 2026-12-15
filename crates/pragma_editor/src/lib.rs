@@ -9,32 +9,36 @@
 //! # A frame
 //!
 //! ```text
-//! editor.handle_input(&events, &ui, &world, &mut host);   // viewport tools, shortcuts
-//! editor.apply(&mut world);                               // sync point: requests -> commands
+//! editor.handle_input(&events, &ui, &world, &mut host, dt); // shortcuts, viewport tools
+//! editor.apply(&mut world);                                 // sync point: requests -> commands
 //! let texture = editor.render_viewport(&mut host, &world)?; // camera + overlay -> engine
+//! // the UI bridge shows `texture` for Editor::VIEWPORT_TEXTURE
 //! ui.frame_with(&pool, &input, |im| editor.ui(im, &world)); // panels queue requests
-//! editor.apply(&mut world);                               // the panels' requests
+//! editor.apply(&mut world);                                 // the panels' requests
 //! runner_input.control.extend(editor.take_control_events()); // play / pause / step
 //! ```
 //!
-//! Every change of the world goes through the [`CommandStack`] (DECISIONS.md #4), so every
-//! change can be undone; the [`LogBuffer`] collects `tracing` events for the log panel.
+//! Every change of the world goes through the [`CommandStack`] (DECISIONS.md #4) as a field
+//! write through the runtime's type registry (DECISIONS.md #13), so every change can be undone;
+//! the [`LogBuffer`] collects `tracing` events for the log panel.
 //!
 //! ```
 //! use pragma_editor::{Editor, prelude::*};
 //! use pragma_editor::core::pragma_ecs::World;
 //! use pragma_editor::core::pragma_math::Vec3;
-//! use pragma_editor::core::pragma_runtime::prelude::Transform;
+//! use pragma_editor::core::pragma_runtime::prelude::{Name, Transform, TypeRegistry};
+//! use pragma_editor::core::{TRANSFORM, vec3_value};
 //!
 //! let mut world = World::new();
+//! TypeRegistry::update(&mut world, |r| r.register_component::<Transform>())?;
 //! let crate_box = world.spawn_bundle((Name::new("Crate"), Transform::IDENTITY))?;
 //! let mut editor = Editor::new();
 //! editor.request(EditorRequest::Select { entity: crate_box, mode: SelectMode::Replace });
 //! editor.request(EditorRequest::SetField {
 //!     entity: crate_box,
-//!     component: "transform".into(),
-//!     field: "translation".into(),
-//!     value: FieldValue::Vec3(Vec3::new(1.0, 2.0, 3.0)),
+//!     component: TRANSFORM.into(),
+//!     path: "translation".into(),
+//!     value: vec3_value(Vec3::new(1.0, 2.0, 3.0)),
 //! });
 //! editor.apply(&mut world);
 //! assert_eq!(world.get::<Transform>(crate_box).map(|t| t.translation), Some(Vec3::new(1.0, 2.0, 3.0)));
@@ -57,40 +61,41 @@ pub use pragma_editor_panels as panels;
 /// The names most editor code needs.
 pub mod prelude {
     pub use pragma_editor_core::{
-        CameraView, CommandCx, CommandStack, ComponentAccess, EditorCamera, EditorCommand,
-        EditorError, EditorRequest, FieldInfo, FieldKind, FieldValue, Gizmo, GizmoAxis, GizmoDelta,
-        GizmoMode, GizmoSpace, Inspectors, LogBuffer, LogFilter, LogLevel, Name, Overlay,
-        OverlayColor, OverlayLine, PickPoll, PickTicket, PlayControl, PlayState, SelectMode,
-        Selection, SetField, Snap, ViewportError, ViewportHost, ViewportId, ViewportSize,
-        ViewportTexture,
+        CameraView, CommandCx, CommandStack, EditorCamera, EditorCommand, EditorError,
+        EditorRequest, Gizmo, GizmoAxis, GizmoDelta, GizmoMode, GizmoSpace, LogBuffer, LogFilter,
+        LogLevel, NAME, Overlay, OverlayColor, OverlayLine, PickPoll, PickTicket, PlayControl,
+        PlayState, SelectMode, Selection, SetField, Snap, TRANSFORM, ViewportError, ViewportHost,
+        ViewportId, ViewportSize, ViewportTexture,
     };
-    pub use pragma_editor_panels::{DockLayout, DockNodes, PanelState};
+    pub use pragma_editor_panels::{DockNodes, PanelState};
 }
 
 use pragma_editor_core::pragma_ecs::{Entity, World};
 use pragma_editor_core::pragma_runtime::prelude::{
     ControlEvent, GlobalTransform, Parent, RuntimeReport, Transform,
 };
+use pragma_editor_core::pragma_runtime::reflect::TypeRegistry;
 use pragma_editor_core::{
-    CommandCx, CommandStack, EditorCamera, EditorRequest, FieldValue, FlyInput, FrameStats, Gizmo,
-    GizmoDelta, GizmoFrame, GizmoMode, Inspectors, LogBuffer, Overlay, PickPoll, PickTicket,
-    PlayControl, SelectMode, Selection, SetField, StatsHistory, ViewportError, ViewportHost,
-    ViewportId, ViewportSize, ViewportTexture,
+    CommandCx, CommandStack, EditorCamera, EditorRequest, FlyInput, FrameStats, Gizmo, GizmoDelta,
+    GizmoFrame, GizmoMode, LogBuffer, Overlay, PickPoll, PickTicket, PlayControl, SelectMode,
+    Selection, SetField, StatsHistory, TRANSFORM, ViewportError, ViewportHost, ViewportId,
+    ViewportSize, ViewportTexture, describe, quat_value, vec3_value,
 };
-use pragma_editor_panels::{DockLayout, DockNodes, PanelCx, PanelState};
+use pragma_editor_panels::{DockNodes, PanelCx, PanelState};
 use pragma_math::{Aabb, Quat, Vec3};
-use pragma_ui::core::geometry::{Rect, Vec2};
-use pragma_ui::core::id::ImageId;
-use pragma_ui::core::input::{
-    InputEvent, Key, KeyEvent, Modifiers, PointerButton, PointerPhase, UserId, WheelDelta,
-};
+use pragma_ui::core::geometry::Vec2;
+use pragma_ui::core::input::{InputEvent, Key, KeyEvent, Modifiers, PointerButton, UserId};
+use pragma_ui::core::texture::ExternalTexture;
 use pragma_ui::prelude::{Im, Ui};
-use pragma_ui::widgets::TextEditing;
+use pragma_ui::widgets::{TextEditing, ViewportEvent};
 
 /// The `tracing` target of the editor's events.
 pub const LOG_TARGET: &str = "pragma_editor";
 
-/// A pointer interaction in the viewport.
+/// Logical pixels per wheel line (the UI's default `wheel_line`).
+const WHEEL_LINE: f32 = 40.0;
+
+/// A pointer interaction in the viewport (positions in viewport pixels).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Interaction {
     Idle,
@@ -101,10 +106,11 @@ enum Interaction {
     },
     /// Dragging a gizmo handle.
     Gizmo,
-    /// Orbiting (secondary button), panning (middle) or looking (secondary + fly keys).
+    /// Orbiting (secondary button; with fly keys held: looking).
     Orbit {
         last: Vec2,
     },
+    /// Panning (middle button).
     Pan {
         last: Vec2,
     },
@@ -119,18 +125,18 @@ struct DragTarget {
 }
 
 /// The viewport's state on the editor side.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ViewportState {
-    /// The physical size the engine renders.
+    /// The size the engine renders, in pixels (the viewport node's physical size).
     size: ViewportSize,
-    /// The image node's rectangle in logical pixels (the last UI frame).
-    rect: Option<Rect>,
-    /// Physical pixels per logical pixel.
+    /// Logical pixels to viewport pixels.
     scale: f32,
     pointer: Option<Vec2>,
     interaction: Interaction,
     modifiers: Modifiers,
     fly: FlyInput,
+    /// The viewport node's events of the last UI frame, handled by the next `handle_input`.
+    events: Vec<ViewportEvent>,
 }
 
 /// The editor: model, tools, panels' state and the request queue.
@@ -142,8 +148,6 @@ pub struct Editor {
     pub selection: Selection,
     /// The history.
     pub history: CommandStack,
-    /// Field access (register the game's components here).
-    pub inspectors: Inspectors,
     /// Play, pause, step.
     pub play: PlayControl,
     /// The viewport camera.
@@ -154,17 +158,14 @@ pub struct Editor {
     pub log: LogBuffer,
     /// Frame stats.
     pub stats: StatsHistory,
-    /// The panels' own state.
+    /// The panels' own state (the dock layout among it).
     pub panels: PanelState,
-    /// The layout of the panels.
-    pub layout: DockLayout,
     /// An entity's world bounds, for focusing (the engine passes its meshes' bounds); the default
     /// is [`origin_bounds`].
     pub bounds: fn(&World, Entity) -> Option<Aabb>,
     requests: Vec<EditorRequest>,
     picks: Vec<(PickTicket, SelectMode)>,
     viewport: ViewportState,
-    viewport_image: Option<ImageId>,
     nodes: DockNodes,
     drag: Vec<DragTarget>,
     overlay: Overlay,
@@ -178,33 +179,34 @@ impl Default for Editor {
 }
 
 impl Editor {
-    /// An editor with the built-in accessors, a 2000-record log, a 1600 × 900 layout.
+    /// The UI texture handle of the scene view: the engine's UI bridge maps it to the texture
+    /// [`render_viewport`](Self::render_viewport) returned (`set_external`).
+    pub const VIEWPORT_TEXTURE: ExternalTexture = ExternalTexture(0x0ED1_7000);
+
+    /// An editor with a 2000-record log and the default docks.
     #[must_use]
     pub fn new() -> Self {
         Self {
             selection: Selection::new(),
             history: CommandStack::default(),
-            inspectors: Inspectors::with_builtins(),
             play: PlayControl::new(),
             camera: EditorCamera::default(),
             gizmo: Gizmo::new(),
             log: LogBuffer::new(2000),
             stats: StatsHistory::new(120),
             panels: PanelState::default(),
-            layout: DockLayout::for_window(1600.0, 900.0),
             bounds: origin_bounds,
             requests: Vec::new(),
             picks: Vec::new(),
             viewport: ViewportState {
-                size: ViewportSize::new(960, 600),
-                rect: None,
+                size: ViewportSize::new(640, 400),
                 scale: 1.0,
                 pointer: None,
                 interaction: Interaction::Idle,
                 modifiers: Modifiers::NONE,
                 fly: FlyInput::default(),
+                events: Vec::new(),
             },
-            viewport_image: None,
             nodes: DockNodes::default(),
             drag: Vec::new(),
             overlay: Overlay::default(),
@@ -212,34 +214,14 @@ impl Editor {
         }
     }
 
-    /// Lays the panels out for a window of `width` × `height` logical pixels at `scale` physical
-    /// pixels per logical one.
-    pub fn set_window(&mut self, width: f32, height: f32, scale: f32) {
-        self.layout = DockLayout::for_window(width, height);
-        self.viewport.scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let px = |v: f32| (v * self.viewport.scale).round().max(1.0) as u32;
-        self.viewport.size =
-            ViewportSize::new(px(self.layout.viewport.0), px(self.layout.viewport.1));
-    }
-
-    /// The viewport's size in physical pixels.
+    /// The viewport's size in pixels (the scene view node's physical size, from the last UI
+    /// frame).
     #[must_use]
     pub fn viewport_size(&self) -> ViewportSize {
         self.viewport.size
     }
 
-    /// The UI image showing the engine's viewport texture (the engine maps its
-    /// [`ViewportTexture`] to an image of the UI until U5's viewport nodes).
-    pub fn set_viewport_image(&mut self, image: Option<ImageId>) {
-        self.viewport_image = image;
-    }
-
-    /// The nodes of the last UI frame (the viewport image, the hierarchy rows).
+    /// The nodes of the last UI frame (the scene view, the hierarchy list, the inspector rows).
     #[must_use]
     pub fn nodes(&self) -> &DockNodes {
         &self.nodes
@@ -278,13 +260,22 @@ impl Editor {
     }
 
     /// The sync point: applies the queued requests to the world through the command stack, in
-    /// order. A failing request is logged and skipped.
+    /// order. A failing request is logged and skipped (a refused field write also shows on its
+    /// inspector row).
     pub fn apply(&mut self, world: &mut World) {
         let requests = std::mem::take(&mut self.requests);
         for r in requests {
             if let Err(e) = self.apply_one(world, r.clone()) {
                 self.errors = self.errors.saturating_add(1);
                 tracing::warn!(target: LOG_TARGET, request = r.name(), "{e}");
+                if let EditorRequest::SetField {
+                    component, path, ..
+                } = &r
+                {
+                    self.panels
+                        .inspector
+                        .set_error(component, path, e.to_string());
+                }
             }
         }
         self.selection.retain_alive(world);
@@ -298,7 +289,7 @@ impl Editor {
         world: &mut World,
         request: EditorRequest,
     ) -> Result<(), pragma_editor_core::EditorError> {
-        let mut cx = CommandCx::new(world, &self.inspectors);
+        let mut cx = CommandCx::new(world);
         match request {
             EditorRequest::Select { entity, mode } => {
                 if !cx.world.contains(entity) {
@@ -306,33 +297,33 @@ impl Editor {
                 }
                 self.selection.select(entity, mode);
                 let label = pragma_editor_panels::entity_label(cx.world, entity);
-                tracing::info!(target: LOG_TARGET, "selected {label} ({} in selection)", self.selection.len());
+                tracing::info!(
+                    target: LOG_TARGET,
+                    "selected {label} ({} in selection)",
+                    self.selection.len()
+                );
             }
             EditorRequest::ClearSelection => {
-                self.selection.clear();
-                tracing::info!(target: LOG_TARGET, "selection cleared");
+                if !self.selection.is_empty() {
+                    self.selection.clear();
+                    tracing::info!(target: LOG_TARGET, "selection cleared");
+                }
             }
             EditorRequest::SetField {
                 entity,
                 component,
-                field,
+                path,
                 value,
             } => {
                 let in_group = self.history.in_group();
-                let shown = value.to_string();
-                self.history.execute(
-                    Box::new(SetField::new(
-                        entity,
-                        component.clone(),
-                        field.clone(),
-                        value,
-                    )),
-                    &mut cx,
-                )?;
+                let command = SetField::new(entity, component, path, value);
+                let target = command.target();
+                let shown = describe(command.new_value());
+                self.history.execute(Box::new(command), &mut cx)?;
                 if in_group {
-                    tracing::trace!(target: LOG_TARGET, "{component}.{field} = {shown}");
+                    tracing::trace!(target: LOG_TARGET, "{target} = {shown}");
                 } else {
-                    tracing::info!(target: LOG_TARGET, "set {component}.{field} = {shown}");
+                    tracing::info!(target: LOG_TARGET, "set {target} = {shown}");
                 }
             }
             EditorRequest::BeginEdit(label) => {
@@ -342,7 +333,11 @@ impl Editor {
             EditorRequest::EndEdit => {
                 self.history.end_group()?;
                 if let Some(l) = self.history.undo_label() {
-                    tracing::info!(target: LOG_TARGET, "end {l}: one undo step ({} in history)", self.history.undo_len());
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        "end {l}: one undo step ({} in history)",
+                        self.history.undo_len()
+                    );
                 }
             }
             EditorRequest::CancelEdit => {
@@ -397,29 +392,40 @@ impl Editor {
         Ok(())
     }
 
-    /// Builds the panels in the default docked layout; their requests apply at the next
-    /// [`apply`](Self::apply).
+    /// Builds the editor's UI (menu bar, toolbar, docks) at the top level of a UI frame; the
+    /// panels' requests apply at the next [`apply`](Self::apply), the scene view's input goes to
+    /// the next [`handle_input`](Self::handle_input).
     pub fn ui(&mut self, im: &mut Im<'_>, world: &World) {
-        let select_mode = select_mode(self.viewport.modifiers);
+        let registry = TypeRegistry::from_world(world);
+        let size = (self.viewport.size.width, self.viewport.size.height);
         let mut cx = PanelCx {
             world,
+            registry: &registry,
             selection: &self.selection,
-            inspectors: &self.inspectors,
             history: &self.history,
             play: self.play.state(),
             gizmo: &self.gizmo,
             log: &self.log,
             stats: &self.stats,
-            select_mode,
+            select_mode: select_mode(self.viewport.modifiers),
+            viewport: (Self::VIEWPORT_TEXTURE, size),
             requests: &mut self.requests,
         };
-        self.nodes = pragma_editor_panels::dock(
-            im,
-            &mut cx,
-            &mut self.panels,
-            &self.layout,
-            self.viewport_image,
-        );
+        self.nodes = pragma_editor_panels::dock(im, &mut cx, &mut self.panels);
+        if let Some(v) = self.nodes.viewport.as_mut() {
+            self.viewport.events.append(&mut v.events);
+            let (w, h) = v.physical_size;
+            if w > 0 && h > 0 {
+                let size = ViewportSize::new(w, h);
+                if size != self.viewport.size {
+                    tracing::debug!(target: LOG_TARGET, "viewport resized to {w}×{h}");
+                    self.viewport.size = size;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let scale = w as f32 / v.rect.width().max(1.0);
+                self.viewport.scale = scale;
+            }
+        }
     }
 
     /// The gizmo's frame on the primary selected entity.
@@ -436,19 +442,8 @@ impl Editor {
         ))
     }
 
-    /// The viewport pixel of a logical UI position.
-    fn to_pixel(&self, p: Vec2) -> Option<(f32, f32)> {
-        let r = self.viewport.rect?;
-        let s = self.viewport.scale;
-        Some(((p.x - r.min.x) * s, (p.y - r.min.y) * s))
-    }
-
-    fn over_viewport(&self, p: Vec2) -> bool {
-        self.viewport.rect.is_some_and(|r| r.contains(p))
-    }
-
-    /// Routes the frame's input: shortcuts (when no widget has the keyboard focus) and pointer
-    /// input over the viewport (camera, gizmo, picking). `ui` is the UI as last laid out.
+    /// Routes the frame's input: shortcuts from `events` (unless a text field has the keyboard),
+    /// and the scene view's events of the last UI frame to the camera, the gizmo and picking.
     pub fn handle_input(
         &mut self,
         events: &[InputEvent],
@@ -457,8 +452,6 @@ impl Editor {
         host: &mut dyn ViewportHost,
         dt: f32,
     ) {
-        self.viewport.rect = self.nodes.viewport.and_then(|n| ui.rect(n));
-        // Shortcuts unless a text field has the keyboard.
         let keyboard_free = ui
             .focused(UserId::PRIMARY)
             .and_then(|n| ui.behavior::<TextEditing>(n))
@@ -471,20 +464,12 @@ impl Editor {
                         self.key(k);
                     }
                 }
-                InputEvent::Pointer(p) => {
-                    self.viewport.modifiers = p.modifiers;
-                    self.pointer(p.position, p.phase, world, host);
-                }
-                InputEvent::Wheel(w) if self.over_viewport(w.position) => {
-                    let steps = match w.delta {
-                        WheelDelta::Lines(v) => v.y,
-                        WheelDelta::Pixels(v) => v.y / 40.0,
-                        _ => 0.0,
-                    };
-                    self.camera.dolly(steps);
-                }
+                InputEvent::Pointer(p) => self.viewport.modifiers = p.modifiers,
                 _ => {}
             }
+        }
+        for e in std::mem::take(&mut self.viewport.events) {
+            self.viewport_event(&e, world, host);
         }
         self.camera.fly(self.viewport.fly, dt);
         self.camera.update(dt);
@@ -495,9 +480,7 @@ impl Editor {
             let ray = self
                 .viewport
                 .pointer
-                .filter(|p| self.over_viewport(*p))
-                .and_then(|p| self.to_pixel(p))
-                .and_then(|(x, y)| host.camera_ray(&self.camera.view(), self.viewport.size, x, y));
+                .and_then(|p| host.camera_ray(&self.camera.view(), self.viewport.size, p.x, p.y));
             self.gizmo.hover(&frame, ray);
         }
     }
@@ -530,7 +513,9 @@ impl Editor {
             match (c, ctrl, shift) {
                 ('z', true, false) => self.request(EditorRequest::Undo),
                 ('z', true, true) | ('y', true, _) => self.request(EditorRequest::Redo),
-                ('w', false, _) => self.request(EditorRequest::SetGizmoMode(GizmoMode::Translate)),
+                ('w', false, _) => {
+                    self.request(EditorRequest::SetGizmoMode(GizmoMode::Translate));
+                }
                 ('e', false, _) => self.request(EditorRequest::SetGizmoMode(GizmoMode::Rotate)),
                 ('f', false, _) => self.request(EditorRequest::FocusSelection),
                 _ => {}
@@ -549,106 +534,117 @@ impl Editor {
         }
     }
 
-    fn pointer(
-        &mut self,
-        p: Vec2,
-        phase: PointerPhase,
-        world: &World,
-        host: &mut dyn ViewportHost,
-    ) {
-        self.viewport.pointer = Some(p);
+    fn viewport_event(&mut self, e: &ViewportEvent, world: &World, host: &mut dyn ViewportHost) {
         let view = self.camera.view();
         let size = self.viewport.size;
-        let ray = self
-            .to_pixel(p)
-            .and_then(|(x, y)| host.camera_ray(&view, size, x, y));
-        match (phase, self.viewport.interaction) {
-            (PointerPhase::Pressed(PointerButton::Primary), Interaction::Idle)
-                if self.over_viewport(p) =>
-            {
-                let took = match (self.gizmo_frame(world), ray) {
-                    (Some(frame), Some(ray)) => self.gizmo.press(&frame, ray),
-                    _ => false,
-                };
-                if took {
-                    self.begin_gizmo_drag(world);
-                } else {
-                    self.viewport.interaction = Interaction::Click {
-                        at: p,
-                        mode: select_mode(self.viewport.modifiers),
-                    };
-                }
-            }
-            (PointerPhase::Pressed(PointerButton::Secondary), Interaction::Idle)
-                if self.over_viewport(p) =>
-            {
-                self.viewport.interaction = Interaction::Orbit { last: p };
-            }
-            (PointerPhase::Pressed(PointerButton::Middle), Interaction::Idle)
-                if self.over_viewport(p) =>
-            {
-                self.viewport.interaction = Interaction::Pan { last: p };
-            }
-            (PointerPhase::Moved, Interaction::Gizmo) => {
-                if let Some(delta) = ray.and_then(|r| self.gizmo.drag(r)) {
-                    self.drag_to(delta);
-                }
-            }
-            (PointerPhase::Moved, Interaction::Orbit { last }) => {
-                let (dx, dy) = (p.x - last.x, p.y - last.y);
-                if self.viewport.fly.is_idle() {
-                    self.camera.orbit(dx, dy);
-                } else {
-                    self.camera.look(dx, dy);
-                }
-                self.viewport.interaction = Interaction::Orbit { last: p };
-            }
-            (PointerPhase::Moved, Interaction::Pan { last }) => {
-                let k = self.viewport.scale;
-                self.camera
-                    .pan((p.x - last.x) * k, (p.y - last.y) * k, size);
-                self.viewport.interaction = Interaction::Pan { last: p };
-            }
-            (PointerPhase::Moved, Interaction::Click { at, .. }) => {
-                // A press that moves is not a click.
-                if (p.x - at.x).hypot(p.y - at.y) > 4.0 {
-                    self.viewport.interaction = Interaction::Idle;
-                }
-            }
-            (PointerPhase::Released(PointerButton::Primary), Interaction::Gizmo) => {
-                if let Some(delta) = ray.and_then(|r| self.gizmo.drag(r)) {
-                    self.drag_to(delta);
-                }
-                self.gizmo.release();
-                self.drag.clear();
-                self.request(EditorRequest::EndEdit);
-                self.viewport.interaction = Interaction::Idle;
-            }
-            (PointerPhase::Released(PointerButton::Primary), Interaction::Click { mode, .. }) => {
-                self.viewport.interaction = Interaction::Idle;
-                if let Some((x, y)) = self.to_pixel(p) {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    match host.request_pick(ViewportId::MAIN, x.max(0.0) as u32, y.max(0.0) as u32)
-                    {
-                        Ok(t) => self.picks.push((t, mode)),
-                        Err(e) => tracing::warn!(target: LOG_TARGET, "pick: {e}"),
+        let ray_at = |p: Vec2| host.camera_ray(&view, size, p.x, p.y);
+        match (e, self.viewport.interaction) {
+            (ViewportEvent::PointerMove { position }, interaction) => {
+                let p = *position;
+                self.viewport.pointer = Some(p);
+                match interaction {
+                    Interaction::Gizmo => {
+                        if let Some(delta) = ray_at(p).and_then(|r| self.gizmo.drag(r)) {
+                            self.drag_to(delta);
+                        }
                     }
+                    Interaction::Orbit { last } => {
+                        let k = 1.0 / self.viewport.scale.max(1e-3);
+                        let (dx, dy) = ((p.x - last.x) * k, (p.y - last.y) * k);
+                        if self.viewport.fly.is_idle() {
+                            self.camera.orbit(dx, dy);
+                        } else {
+                            self.camera.look(dx, dy);
+                        }
+                        self.viewport.interaction = Interaction::Orbit { last: p };
+                    }
+                    Interaction::Pan { last } => {
+                        self.camera.pan(p.x - last.x, p.y - last.y, size);
+                        self.viewport.interaction = Interaction::Pan { last: p };
+                    }
+                    Interaction::Click { at, .. } => {
+                        // A press that moves is not a click.
+                        if (p.x - at.x).hypot(p.y - at.y) > 4.0 * self.viewport.scale {
+                            self.viewport.interaction = Interaction::Idle;
+                        }
+                    }
+                    Interaction::Idle => {}
                 }
             }
             (
-                PointerPhase::Released(PointerButton::Secondary | PointerButton::Middle)
-                | PointerPhase::Cancelled,
-                Interaction::Orbit { .. } | Interaction::Pan { .. },
+                ViewportEvent::PointerDown {
+                    button,
+                    position,
+                    modifiers,
+                },
+                Interaction::Idle,
             ) => {
-                self.viewport.interaction = Interaction::Idle;
-                self.viewport.fly = FlyInput::default();
+                let p = *position;
+                self.viewport.pointer = Some(p);
+                self.viewport.modifiers = *modifiers;
+                match button {
+                    PointerButton::Primary => {
+                        let took = match (self.gizmo_frame(world), ray_at(p)) {
+                            (Some(frame), Some(ray)) => self.gizmo.press(&frame, ray),
+                            _ => false,
+                        };
+                        if took {
+                            self.begin_gizmo_drag(world);
+                        } else {
+                            self.viewport.interaction = Interaction::Click {
+                                at: p,
+                                mode: select_mode(*modifiers),
+                            };
+                        }
+                    }
+                    PointerButton::Secondary => {
+                        self.viewport.interaction = Interaction::Orbit { last: p };
+                    }
+                    PointerButton::Middle => {
+                        self.viewport.interaction = Interaction::Pan { last: p };
+                    }
+                    _ => {}
+                }
             }
-            (PointerPhase::Cancelled, Interaction::Gizmo) => {
-                self.gizmo.release();
-                self.drag.clear();
-                self.request(EditorRequest::CancelEdit);
-                self.viewport.interaction = Interaction::Idle;
+            (
+                ViewportEvent::PointerUp {
+                    button, position, ..
+                },
+                interaction,
+            ) => {
+                let p = *position;
+                match (button, interaction) {
+                    (PointerButton::Primary, Interaction::Gizmo) => {
+                        if let Some(delta) = ray_at(p).and_then(|r| self.gizmo.drag(r)) {
+                            self.drag_to(delta);
+                        }
+                        self.gizmo.release();
+                        self.drag.clear();
+                        self.request(EditorRequest::EndEdit);
+                        self.viewport.interaction = Interaction::Idle;
+                    }
+                    (PointerButton::Primary, Interaction::Click { mode, .. }) => {
+                        self.viewport.interaction = Interaction::Idle;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let (x, y) = (p.x.max(0.0) as u32, p.y.max(0.0) as u32);
+                        match host.request_pick(ViewportId::MAIN, x, y) {
+                            Ok(t) => self.picks.push((t, mode)),
+                            Err(e) => tracing::warn!(target: LOG_TARGET, "pick: {e}"),
+                        }
+                    }
+                    (
+                        PointerButton::Secondary | PointerButton::Middle,
+                        Interaction::Orbit { .. } | Interaction::Pan { .. },
+                    ) => {
+                        self.viewport.interaction = Interaction::Idle;
+                        self.viewport.fly = FlyInput::default();
+                    }
+                    _ => {}
+                }
             }
+            // The UI reports the wheel in logical pixels (40 per line).
+            (ViewportEvent::Wheel { delta, .. }, _) => self.camera.dolly(delta.y / WHEEL_LINE),
+            (ViewportEvent::Leave, Interaction::Idle) => self.viewport.pointer = None,
             _ => {}
         }
     }
@@ -687,19 +683,18 @@ impl Editor {
     fn drag_to(&mut self, delta: GizmoDelta) {
         let mut out = Vec::with_capacity(self.drag.len());
         for t in &self.drag {
-            let (field, value) = match delta {
+            let (path, value) = match delta {
                 GizmoDelta::Translate(d) => {
                     // A world offset in the parent's space.
                     let local = match t.parent {
                         Some(p) => {
-                            let inv = p.rotation.inverse();
+                            let v = p.rotation.inverse() * d;
                             let s = p.scale;
-                            let v = inv * d;
                             Vec3::new(v.x / s.x, v.y / s.y, v.z / s.z)
                         }
                         None => d,
                     };
-                    ("translation", FieldValue::Vec3(t.start.translation + local))
+                    ("translation", vec3_value(t.start.translation + local))
                 }
                 GizmoDelta::Rotate(q) => {
                     let q = match t.parent {
@@ -707,14 +702,14 @@ impl Editor {
                         None => q,
                     };
                     let r: Quat = q.mul_quat(t.start.rotation).normalize_or(t.start.rotation);
-                    ("rotation", FieldValue::Quat(r))
+                    ("rotation", quat_value(r))
                 }
                 _ => continue,
             };
             out.push(EditorRequest::SetField {
                 entity: t.entity,
-                component: "transform".into(),
-                field: field.into(),
+                component: TRANSFORM.into(),
+                path: path.into(),
                 value,
             });
         }
@@ -732,7 +727,6 @@ impl Editor {
         host: &mut dyn ViewportHost,
         world: &World,
     ) -> Result<ViewportTexture, ViewportError> {
-        // Picks first: an answer selects before this frame's overlay is built.
         let mut keep = Vec::with_capacity(self.picks.len());
         for (ticket, mode) in std::mem::take(&mut self.picks) {
             match host.poll_pick(ticket) {
@@ -750,7 +744,9 @@ impl Editor {
         }
         self.picks = keep;
         self.overlay.clear();
-        self.overlay.grid(10, 1.0);
+        if self.panels.show_grid {
+            self.overlay.grid(10, 1.0);
+        }
         self.overlay
             .selected
             .extend_from_slice(self.selection.entities());

@@ -44,10 +44,10 @@ use pragma_editor::prelude::*;
 use pragma_editor::{Editor, EditorModule, EditorResource};
 use pragma_math::{Quat, Vec3};
 use pragma_ui::core::geometry::{Rect, Size, Vec2};
-use pragma_ui::core::id::ImageId;
 use pragma_ui::core::input::{
     InputEvent, Key, KeyEvent, Modifiers, PointerButton, PointerEvent, WheelDelta, WheelEvent,
 };
+use pragma_ui::core::texture::{TextureFormat, TexturePage};
 use pragma_ui::prelude::{Ui, UiInput, UiSettings};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -79,11 +79,37 @@ fn center(ui: &Ui, n: Option<pragma_ui::core::id::NodeId>) -> Option<Vec2> {
 }
 
 /// A world point to logical UI coordinates through the viewport.
-fn world_to_ui(ed: &Editor, ui: &Ui, p: Vec3) -> Option<Vec2> {
-    let rect = ed.nodes().viewport.and_then(|n| ui.rect(n))?;
+fn world_to_ui(ed: &Editor, _ui: &Ui, p: Vec3) -> Option<Vec2> {
+    let rect = ed.nodes().viewport.as_ref()?.rect;
     let (x, y, _) = ed.camera.view().project(ed.viewport_size(), p)?;
     let s = ed.viewport_size().width as f32 / rect.width();
     Some(Vec2::new(rect.min.x + x / s, rect.min.y + y / s))
+}
+
+/// The center-left of a hierarchy row (all parents are expanded).
+fn tree_row(
+    ed: &Editor,
+    ui: &Ui,
+    world: &pragma_editor::core::pragma_ecs::World,
+    e: pragma_editor::core::pragma_ecs::Entity,
+) -> Option<Vec2> {
+    let (list, _) = ed.nodes().tree_list?;
+    let list = ui.rect(list)?;
+    let i = pragma_editor::panels::hierarchy_rows(world)
+        .iter()
+        .position(|r| r.entity == e)?;
+    let r = ed.nodes().tree_row_rect(list, i);
+    Some(Vec2::new(r.min.x + 60.0, r.center().y))
+}
+
+/// A point in the value column of an inspector row, `fx` across it.
+fn grid_value(ed: &Editor, ui: &Ui, path: &str, fx: f32) -> Option<Vec2> {
+    let row = ed.nodes().field(path)?;
+    let tree = ui.tree();
+    let name = tree.first_child(row)?;
+    let value = tree.next_sibling(name)?;
+    let r = ui.rect(value)?;
+    Some(Vec2::new(r.min.x + r.width() * fx, r.center().y))
 }
 
 fn lerp(a: Vec2, b: Vec2, k: f32) -> Vec2 {
@@ -296,9 +322,7 @@ fn transform_of(app: &App, e: pragma_editor::core::pragma_ecs::Entity) -> Option
 fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out.join("frames"))?;
     let mut editor = Editor::new();
-    editor.inspectors.register(scene::ShapeAccess);
     editor.bounds = scene::shape_bounds;
-    editor.set_window(WINDOW.width, WINDOW.height, 1.0);
     editor.camera = EditorCamera::new(Vec3::new(0.0, 0.8, 0.0), 32.0, -24.0, 11.0);
     let log = editor.log.clone();
     let subscriber = tracing_subscriber::registry().with(log.layer());
@@ -316,7 +340,6 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
 
     let mut ui = Ui::new(UiSettings::default())?;
     let mut host = SoftViewport::new();
-    let mut image: Option<ImageId> = None;
     let mut script = Script {
         pointer: Vec2::new(640.0, 760.0),
         from: Vec2::new(640.0, 760.0),
@@ -338,15 +361,15 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             .ok_or("the editor resource is missing")?;
         let ed = &mut res.0;
         let targets = Targets {
-            row_crate: center(&ui, ed.nodes().row(scene.crate_box)),
+            row_crate: tree_row(ed, &ui, app.world(), scene.crate_box),
             gizmo_x: None,
             ring_y: None,
-            field_y: center(&ui, ed.nodes().field("transform.translation.Y")),
+            field_y: grid_value(ed, &ui, "pragma.Transform.translation", 0.5),
             undo: center(&ui, ed.nodes().button("undo")),
             mode: center(&ui, ed.nodes().button("mode")),
             play: center(&ui, ed.nodes().button("play")),
             step: center(&ui, ed.nodes().button("step")),
-            viewport_center: center(&ui, ed.nodes().viewport),
+            viewport_center: ed.nodes().viewport.as_ref().map(|v| v.rect.center()),
             pillar: app
                 .world()
                 .get::<GlobalTransform>(scene.pillar)
@@ -370,11 +393,13 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             tracing::warn!(target: "demo", "viewport: {e}");
         }
         let size = ed.viewport_size();
-        if let Some(old) = image.take() {
-            let _ = ui.remove_image(old);
-        }
-        image = Some(ui.add_image(size.width, size.height, host.image.clone())?);
-        ed.set_viewport_image(image);
+        // The engine's UI bridge would map Editor::VIEWPORT_TEXTURE to its render texture.
+        let texture = TexturePage::from_pixels(
+            size.width,
+            size.height,
+            TextureFormat::Rgba8,
+            host.image.clone(),
+        )?;
 
         let ui_input = UiInput::new(f64::from(frame) * f64::from(dt), WINDOW)
             .with_dt(dt)
@@ -382,7 +407,12 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let world = app.world();
         let output = ui.frame_with(app.pool(), &ui_input, |im| ed.ui(im, world))?;
         let mut canvas = raster::Canvas::new(WINDOW.width as u32, WINDOW.height as u32, BACKGROUND);
-        raster::draw(&mut canvas, output.mesh, &output.textures);
+        raster::draw_with_externals(
+            &mut canvas,
+            output.mesh,
+            &output.textures,
+            &[(Editor::VIEWPORT_TEXTURE, &texture)],
+        );
         for w in output.report.warnings() {
             eprintln!("frame {frame}: {w}");
         }
@@ -488,8 +518,12 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let ed = &mut res.0;
         let mut ui2 = Ui::new(UiSettings::default())?;
         let size = ed.viewport_size();
-        let img = ui2.add_image(size.width, size.height, host.image.clone())?;
-        ed.set_viewport_image(Some(img));
+        let texture = TexturePage::from_pixels(
+            size.width,
+            size.height,
+            TextureFormat::Rgba8,
+            host.image.clone(),
+        )?;
         let world = app.world();
         for f in 0..3 {
             let ui_input = UiInput::new(f64::from(f) / 30.0, WINDOW).with_scale_factor(2.0);
@@ -500,7 +534,12 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
                     WINDOW.height as u32 * 2,
                     BACKGROUND,
                 );
-                raster::draw(&mut canvas, output.mesh, &output.textures);
+                raster::draw_with_externals(
+                    &mut canvas,
+                    output.mesh,
+                    &output.textures,
+                    &[(Editor::VIEWPORT_TEXTURE, &texture)],
+                );
                 raster::save_png(&canvas, &out.join("editor@2x.png"))?;
             }
         }
