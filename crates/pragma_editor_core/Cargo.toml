@@ -1,0 +1,24 @@
+[package]
+name = "pragma_editor_core"
+description = "The pragma editor's model: selection, commands with undo and redo, play control, the viewport contract, the viewport camera, gizmos and the log buffer, headless"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Unpublished until its git dependencies are on crates.io.
+publish = false
+
+[dependencies]
+pragma_ecs = { workspace = true }
+pragma_runtime = { workspace = true }
+pragma_math = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true
