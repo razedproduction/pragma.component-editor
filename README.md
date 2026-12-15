@@ -11,8 +11,24 @@ It is a **library, not the engine**. The editor program (`pragma-editor`) is ass
 
 ## Status
 
-**0.0.1: planning (M0).** The first milestone is the editor slice of the engine's
-editor-first plan (pragma.engine `docs/roadmap.md`, stage E3). See the [roadmap](docs/roadmap.md).
+**0.0.1: the editor shell of stage E3 (M1) is in.** Selection, commands with undo / redo,
+play / pause / step, the viewport contract, the viewport camera, translate and rotate gizmos,
+picking, and the hierarchy, inspector, log, stats and toolbar panels in a docked layout, all
+headless. The inspector reaches components through a narrow field-access seam that the runtime's
+type registry implements next (DECISIONS #8). See the [roadmap](docs/roadmap.md).
+
+| Crate | Contents |
+|---|---|
+| `pragma_editor_core` | the model, commands, the viewport contract, camera, gizmos, log buffer |
+| `pragma_editor_panels` | the panels on `pragma_ui`'s immediate facade, the docked layout |
+| `pragma_editor` | `Editor`, `EditorModule`, the `editor_demo` example |
+
+```text
+cargo run --release -p pragma_editor --example editor_demo -- target/editor-e3-media
+```
+
+runs a scripted session headless (select, gizmo move, inspector edit, rotate, undo, redo, pick,
+focus, play) and writes screenshots and video frames; CI uploads them as `editor-e3-media`.
 
 ## Place in the stack
 
@@ -26,6 +42,7 @@ pragma_ecs, pragma_core
 
 ## Design
 
+- [Architecture](docs/architecture.md): the frame, commands, the viewport contract
 - [Roadmap](docs/roadmap.md)
 - [Decision log](DECISIONS.md)
 

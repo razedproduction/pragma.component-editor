@@ -1,0 +1,104 @@
+# pragma.component-editor architecture
+
+The editor is a library (DECISIONS #1): a model, panels and tools that pragma.engine's
+`pragma-editor` assembles with a window, the renderer and the other components. It is headless by
+construction: everything here runs and is tested without a GPU (DECISIONS #6).
+
+## Crates
+
+| Layer | Crate | Contents |
+|---|---|---|
+| 0 | `pragma_editor_core` | `Selection`; `EditorCommand`, `SetField`, `CommandGroup`, `CommandStack`; `ComponentAccess`, `Inspectors`, `FieldValue`; `PlayControl`; the viewport contract (`ViewportHost`, `CameraView`, `Overlay`); `EditorCamera`; `Gizmo`; `LogBuffer` / `LogLayer`; `StatsHistory`; `EditorRequest` |
+| 1 | `pragma_editor_panels` | hierarchy, inspector, log, stats, toolbar, viewport panels on `pragma_ui`'s immediate facade; `DockLayout` and `dock` |
+| 2 | `pragma_editor` | `Editor` (input routing, the sync point, the viewport frame), `EditorModule` for a runtime `App`, the prelude; the `editor_demo` example |
+
+Dependencies: `pragma_runtime` (App, modules, `ControlEvent`, `RuntimeReport`, transforms),
+`pragma_ecs`, `pragma_math`, `pragma_ui`, `tracing`, `tracing-subscriber` (registry layer only).
+Never the renderer (DECISIONS #2, #3).
+
+## The frame
+
+```text
+runner input ──► Editor::handle_input(events, &ui, &world, host, dt)
+                   shortcuts (Ctrl+Z / Ctrl+Y, W / E, F, Esc) unless a text field has focus
+                   viewport pointer: gizmo press/drag/release, click → host.request_pick,
+                   secondary drag → orbit (fly with WASD/QE while held), middle → pan, wheel → dolly
+                   ──► EditorRequest queue
+host.sync(world)  (engine extraction)
+Editor::render_viewport(host, &world)
+                   poll picks (a ready pick queues Select / ClearSelection)
+                   Overlay = grid + selected entities + gizmo lines
+                   host.render(MAIN, size, camera.view(), &overlay) ──► ViewportTexture ──► UI image
+ui.frame_with(.., |im| editor.ui(im, &world))
+                   dock: toolbar | hierarchy | viewport + log | inspector + stats
+                   panels read the model, queue requests
+app.frame(input + editor.take_control_events())
+                   editor/stats (First): RuntimeReport → StatsHistory
+                   … game systems …
+                   editor/apply (PostUpdate): requests → commands on the CommandStack
+                   transform propagation, extraction
+```
+
+## Commands and undo
+
+Every world change is an `EditorCommand` (`apply`, `revert`, `merge`) executed on the
+`CommandStack` (bounded, 256 steps by default). `SetField` sets one field through `Inspectors`; it
+reads the old value on first apply and restores it on undo. Interactions are bracketed by
+`BeginEdit` / `EndEdit`: the group merges consecutive `SetField`s of the same target and is one
+undo step under its label. `CancelEdit` reverts the open group. A command that fails changes
+nothing and is not recorded; a failed undo keeps the step (DECISIONS #4, #12).
+
+## The viewport contract (DECISIONS #3, #9)
+
+```rust
+pub trait ViewportHost {
+    /// Render `camera`'s view into a texture of `size` physical pixels, overlay on top.
+    fn render(&mut self, viewport: ViewportId, size: ViewportSize, camera: &CameraView,
+              overlay: &Overlay) -> Result<ViewportTexture, ViewportError>;
+    /// Which entity is at pixel (x, y) of the last rendered frame: answered later.
+    fn request_pick(&mut self, viewport: ViewportId, x: u32, y: u32)
+        -> Result<PickTicket, ViewportError>;
+    /// Pending | Ready(Option<Entity>) | Lost; a ready answer is returned once.
+    fn poll_pick(&mut self, ticket: PickTicket) -> PickPoll;
+    /// The world ray through pixel (x, y); default `CameraView::ray`.
+    fn camera_ray(&self, camera: &CameraView, size: ViewportSize, x: f32, y: f32) -> Option<Ray>;
+}
+```
+
+- `CameraView { position, rotation, fov_y, near, far }`: right-handed, `-Z` forward, `+Y` up;
+  `view()`, `projection(size)` (`Mat4::perspective_rh`, depth 0..1), `ray`, `project`,
+  `world_per_pixel`.
+- `Overlay { lines: Vec<OverlayLine { a, b, color, on_top }>, selected: Vec<Entity> }`: lines in
+  world space (gizmo lines `on_top`, grid depth-tested); `selected` for the outline pass, the
+  last one primary.
+- `ViewportError`: `ZeroSize`, `UnknownViewport`, `OutOfBounds`, `DeviceLost`, `Backend`.
+
+The engine implements it over the renderer's views on textures and its pick pass (renderer R3).
+`editor_demo` implements it on the CPU (`examples/editor_demo/host.rs`): boxes with a depth and an
+id buffer at 2× supersampling, the outline from the id buffer, picks from the id buffer one frame
+later; the session tests use a ray-cast double.
+
+## Gizmos and camera
+
+The gizmo keeps a constant screen size: one gizmo unit is `size_px × world_per_pixel` at its
+origin. Hit tests run in gizmo space: translate handles are `Aabb`s along the axes
+(`Ray::intersect_aabb`), rotate rings are `Plane` hits within a tolerance of the unit circle.
+Translation drags take the closest point between the pointer ray and the axis line (ignored within
+~2.5° of looking along it); rotation drags take the signed angle between the start and current
+directions in the ring's plane. Both snap (`Snap`). The delta is world-space and converted into the
+parent's space for children. `EditorCamera` orbits a target (yaw about world Y, pitch clamped to
+±89°), looks and flies (the eye fixed / moving), pans keeping the point under the pointer, dollies
+exponentially, and focuses on bounds smoothly.
+
+### Mapping onto renderer R3 (for pragma.engine)
+
+| Contract | Renderer R3 |
+|---|---|
+| `render(.., size, camera, overlay)` | `add_render_texture(w, h)` once, `resize_render_texture` when `size` changes; a camera with `RenderTarget::Texture(id)` and `CameraView::view()` / `projection(size)`; `ViewportTexture(id)` → `UiTexture::Asset(id)` |
+| `overlay.lines` | the renderer's debug lines (`on_top`: no depth test) |
+| `overlay.selected` | `set_outline(0, Outline::new(ids, color))` with `ids = entity.to_bits()` (the last entity primary: a second group with another color), `clear_outline` when empty |
+| `request_pick(x, y)` | `pick(target, x, y)` → `PickRequest`; keep `PickTicket ↔ PickRequest` |
+| `poll_pick(ticket)` | `FrameReport::picks`: `PickResult { object: Option<NonZeroU64> }` → `Entity::from_bits(object)`; a texture resize → `Lost` |
+| `camera_ray` | the default (`CameraView::ray`) as long as the camera uses `CameraView`'s matrices |
+
+`MeshInstance::object` should be `entity.to_bits()` so a pick maps back without a table.
