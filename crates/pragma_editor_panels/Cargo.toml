@@ -1,0 +1,20 @@
+[package]
+name = "pragma_editor_panels"
+description = "The pragma editor's panels on the pragma UI immediate facade: hierarchy, inspector, log, stats, toolbar, viewport, the default docked layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Unpublished until its git dependencies are on crates.io.
+publish = false
+
+[dependencies]
+pragma_editor_core = { workspace = true }
+pragma_ui = { workspace = true, features = ["widgets", "bundled-font"] }
+
+[lints]
+workspace = true
