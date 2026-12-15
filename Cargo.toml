@@ -25,9 +25,9 @@ pragma_ecs = "1.1.0"
 # `[sources] allow-git` (DECISIONS.md #7).
 #
 # The runtime 0.3.0 (slice E3): App, modules, ControlEvent, RuntimeReport, transforms, and the
-# type registry with field access (runtime DECISIONS #50). Pinned to the E3 branch head until it
-# merges (DECISIONS.md #13).
-pragma_runtime = { git = "https://github.com/razedproduction/pragma.component-runtime", rev = "2cec9480785a3f54efe35abc3e9e6ac6ba88e7af", version = "=0.3.0", default-features = false, features = ["transform"] }
+# type registry with field access (runtime DECISIONS #50): the merge of runtime PR #6
+# (DECISIONS.md #13).
+pragma_runtime = { git = "https://github.com/razedproduction/pragma.component-runtime", rev = "44ad2477f297fefd7f5041236881b7366784dd72", version = "=0.3.0", default-features = false, features = ["transform"] }
 # The math of the ecosystem: Vec3, Quat, Mat4, Ray, Aabb, Plane (one revision in the whole tree,
 # the one the runtime pins).
 pragma_math = { git = "https://github.com/razedproduction/pragma.component-math", rev = "e0c633d022cf67d50edce38ee363773b3187c8c0", version = "0.3.0" }

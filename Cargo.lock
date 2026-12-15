@@ -428,7 +428,7 @@ dependencies = [
 [[package]]
 name = "pragma_runtime"
 version = "0.3.0"
-source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=2cec9480785a3f54efe35abc3e9e6ac6ba88e7af#2cec9480785a3f54efe35abc3e9e6ac6ba88e7af"
+source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=44ad2477f297fefd7f5041236881b7366784dd72#44ad2477f297fefd7f5041236881b7366784dd72"
 dependencies = [
  "pragma_runtime_app",
  "pragma_runtime_reflect",
@@ -438,7 +438,7 @@ dependencies = [
 [[package]]
 name = "pragma_runtime_app"
 version = "0.3.0"
-source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=2cec9480785a3f54efe35abc3e9e6ac6ba88e7af#2cec9480785a3f54efe35abc3e9e6ac6ba88e7af"
+source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=44ad2477f297fefd7f5041236881b7366784dd72#44ad2477f297fefd7f5041236881b7366784dd72"
 dependencies = [
  "pragma_runtime_core",
 ]
@@ -446,7 +446,7 @@ dependencies = [
 [[package]]
 name = "pragma_runtime_core"
 version = "0.3.0"
-source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=2cec9480785a3f54efe35abc3e9e6ac6ba88e7af#2cec9480785a3f54efe35abc3e9e6ac6ba88e7af"
+source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=44ad2477f297fefd7f5041236881b7366784dd72#44ad2477f297fefd7f5041236881b7366784dd72"
 dependencies = [
  "pragma_core",
  "pragma_ecs",
@@ -456,7 +456,7 @@ dependencies = [
 [[package]]
 name = "pragma_runtime_reflect"
 version = "0.3.0"
-source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=2cec9480785a3f54efe35abc3e9e6ac6ba88e7af#2cec9480785a3f54efe35abc3e9e6ac6ba88e7af"
+source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=44ad2477f297fefd7f5041236881b7366784dd72#44ad2477f297fefd7f5041236881b7366784dd72"
 dependencies = [
  "pragma_math",
  "pragma_runtime_core",
@@ -467,7 +467,7 @@ dependencies = [
 [[package]]
 name = "pragma_runtime_reflect_derive"
 version = "0.3.0"
-source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=2cec9480785a3f54efe35abc3e9e6ac6ba88e7af#2cec9480785a3f54efe35abc3e9e6ac6ba88e7af"
+source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=44ad2477f297fefd7f5041236881b7366784dd72#44ad2477f297fefd7f5041236881b7366784dd72"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -477,7 +477,7 @@ dependencies = [
 [[package]]
 name = "pragma_runtime_transform"
 version = "0.3.0"
-source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=2cec9480785a3f54efe35abc3e9e6ac6ba88e7af#2cec9480785a3f54efe35abc3e9e6ac6ba88e7af"
+source = "git+https://github.com/razedproduction/pragma.component-runtime?rev=44ad2477f297fefd7f5041236881b7366784dd72#44ad2477f297fefd7f5041236881b7366784dd72"
 dependencies = [
  "pragma_math",
  "pragma_runtime_core",
