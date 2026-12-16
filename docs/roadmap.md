@@ -54,7 +54,13 @@ the hierarchy, moved with the gizmo, edited in the inspector, and every change u
 - [x] Address selection, commands, requests, hierarchy and viewport results by scene id.
 - [x] Preserve ids on delete undo and create / duplicate redo. Restore reflected links across
   deleted subtrees and keep selection and field history valid through play / stop.
-- [ ] Pin both runtime dependencies to a published step 0a revision and refresh the lockfile.
+- [x] Pin both runtime dependencies to a published step 0a revision and refresh the lockfile.
+
+#### E4 pin review (2026-12-17)
+
+Range `50d9828..HEAD` for this pin update. Pin runtime and its reflection crate to runtime PR #8 (`1b720d1`).
+No public API change in this update. Windows locked workspace tests, strict Clippy, audit and deny passed.
+Linux and hosted CI pending. Recheck the revisions after upstream merges.
 
 #### Review record (2026-12-16)
 

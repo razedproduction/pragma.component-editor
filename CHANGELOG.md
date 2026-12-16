@@ -13,6 +13,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Changed
 
+- Pin runtime and its reflection crate to runtime PR #8 (`1b720d1`).
+
 - Breaking change for E4. Selection, requests, commands, tree rows, picks and overlay selection
   use `SceneId`. Use `pragma_editor_core::resolve` at ECS boundaries. Removed the command and
   selection remapping APIs. Delete undo restores the selection and reflected references across
