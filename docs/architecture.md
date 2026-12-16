@@ -35,6 +35,10 @@ ui.frame_with(.., |im| editor.ui(im, &world))
                    app root: menu bar | toolbar | docks (hierarchy | scene + log | inspector + stats)
                    panels read the model and the registry, queue requests;
                    the scene view node reports its physical size (the next render size) and events
+runner: input.control.extend(editor.take_control_events())
+        input.now = …
+        if editor.next_replay_input(&mut replay_input) { app.frame(replay_input) }  // timeline
+        else { editor.record_input(&input);  app.frame(input) }                       // live
 app.frame(input + editor.take_control_events())
                    editor/stats (First): RuntimeReport → StatsHistory
                    … game systems …
@@ -118,3 +122,20 @@ exponentially, and focuses on bounds smoothly.
 | `camera_ray` | the default (`CameraView::ray`) as long as the camera uses `CameraView`'s matrices |
 
 `MeshInstance::object` should be `entity.to_bits()` so a pick maps back without a table.
+
+## Entities, scenes, play mode and the timeline (DECISIONS #15–#18)
+
+- **Entity commands** (`CreateEntity`, `DeleteEntities`, `DuplicateEntities`, `Reparent`,
+  `AddComponent`, `RemoveComponent`) run on the same stack. A subtree is kept as runtime scene
+  data; what comes back after an undo has **new entity ids**, so a command reports `(old, new)`
+  pairs (`CommandCx::remapped`) and the stack, and the selection, map through them.
+- **Scenes**: the whole world as the runtime's scene text; the document's clean point is the
+  history's (`mark_clean`); New / Open need `discard: true` with unsaved changes (the File menu
+  asks first).
+- **Play**: Play (or Step) from editing takes a `Snapshot` and starts a `Recorder`; the history is
+  frozen until Stop restores the snapshot and maps the selection and the history through the
+  `RestoreReport`.
+- **Timeline**: after Stop the `Replay` holds the recording and a snapshot of the restored world;
+  seek / step / play move its target and the runner feeds `Editor::next_replay_input` to the app;
+  seeking backwards restores the start. Edits wait until the cursor is back at frame 0 (or the
+  timeline is closed).

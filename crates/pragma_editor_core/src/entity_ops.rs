@@ -11,7 +11,8 @@ use std::any::Any;
 use std::collections::BTreeSet;
 
 use pragma_ecs::{Entity, World};
-use pragma_runtime::prelude::{Children, Name, Parent, Transform};
+use pragma_math::Vec3;
+use pragma_runtime::prelude::{Children, GlobalTransform, Name, Parent, Transform};
 use pragma_runtime::reflect::{PrimitiveKind, TypeInfo, TypeKind, TypeRegistry, Value};
 use pragma_runtime::scene::{
     Capture, DANGLING, LoadMode, SCENE_ID_NAME, SceneData, SceneId, assign_scene_ids, capture,
@@ -72,6 +73,46 @@ fn insert_child_at(
         set_parent(world, t, parent).map_err(ecs)?;
     }
     Ok(())
+}
+
+/// The world transform of `entity`, composed from the local transforms up its parent chain (it
+/// does not rely on the propagation having run). `None` for an entity without a `Transform`, or
+/// a chain with a shear.
+fn world_of(world: &World, entity: Entity) -> Option<Transform> {
+    let mut chain = vec![entity];
+    let mut up = world.get::<Parent>(entity).map(Parent::get);
+    while let Some(p) = up {
+        // The hierarchy is acyclic and its depth bounded: the walk ends.
+        chain.push(p);
+        up = world.get::<Parent>(p).map(Parent::get);
+    }
+    let mut g = GlobalTransform::IDENTITY;
+    for &e in chain.iter().rev() {
+        if let Some(t) = world.get::<Transform>(e) {
+            g = g.mul_transform(*t);
+        }
+    }
+    world.get::<Transform>(entity)?;
+    g.to_transform()
+}
+
+/// The local transform that keeps `child`'s world transform under `parent` (`None`: at the top
+/// level). Exact for a uniform parent scale; with a non-uniform one and a rotated child the
+/// scale is the component-wise ratio.
+fn local_keeping_world(world: &World, child: Entity, parent: Option<Entity>) -> Option<Transform> {
+    let c = world_of(world, child)?;
+    let Some(parent) = parent else {
+        return Some(c);
+    };
+    let p = world_of(world, parent)?;
+    let inv = p.rotation.inverse();
+    let d = inv.mul_vec3(c.translation - p.translation);
+    let div = |a: Vec3, b: Vec3| Vec3::new(a.x / b.x, a.y / b.y, a.z / b.z);
+    Some(Transform {
+        translation: div(d, p.scale),
+        rotation: inv.mul_quat(c.rotation),
+        scale: div(c.scale, p.scale),
+    })
 }
 
 /// A captured subtree: its scene data, the live entity of each scene id, and where its top-level
@@ -411,13 +452,15 @@ impl EditorCommand for DuplicateEntities {
 
 /// Moves an entity under another one (or to the top level).
 ///
-/// The entity keeps its local transform (DECISIONS.md #16).
+/// The entity keeps its world transform: its local transform is recomputed for the new parent
+/// (DECISIONS.md #16). Undo puts the parent, the position among its siblings and the local
+/// transform back.
 #[derive(Debug, Clone)]
 pub struct Reparent {
     entity: Entity,
     parent: Option<Entity>,
     index: Option<usize>,
-    old: Option<(Option<Entity>, usize)>,
+    old: Option<(Option<Entity>, usize, Option<Transform>)>,
 }
 
 impl Reparent {
@@ -444,6 +487,8 @@ impl EditorCommand for Reparent {
         if !w.contains(self.entity) {
             return Err(EditorError::MissingEntity(self.entity));
         }
+        let old_local = w.get::<Transform>(self.entity).copied();
+        let kept = local_keeping_world(w, self.entity, self.parent);
         let old_parent = w.get::<Parent>(self.entity).map(Parent::get);
         let old_index = old_parent
             .and_then(|p| w.get::<Children>(p))
@@ -462,24 +507,35 @@ impl EditorCommand for Reparent {
             }
             None => remove_parent(w, self.entity).map_err(ecs)?,
         }
+        if let Some(t) = kept
+            && let Some(slot) = w.get_mut::<Transform>(self.entity)
+        {
+            *slot = t;
+        }
         if self.old.is_none() {
-            self.old = Some((old_parent, old_index));
+            self.old = Some((old_parent, old_index, old_local));
         }
         Ok(())
     }
 
     fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        let (parent, index) = self.old.ok_or(EditorError::NothingTo("revert"))?;
+        let (parent, index, local) = self.old.ok_or(EditorError::NothingTo("revert"))?;
         match parent {
-            Some(p) => insert_child_at(cx.world, self.entity, p, index),
-            None => remove_parent(cx.world, self.entity).map_err(ecs),
+            Some(p) => insert_child_at(cx.world, self.entity, p, index)?,
+            None => remove_parent(cx.world, self.entity).map_err(ecs)?,
         }
+        if let Some(t) = local
+            && let Some(slot) = cx.world.get_mut::<Transform>(self.entity)
+        {
+            *slot = t;
+        }
+        Ok(())
     }
 
     fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
         self.entity = map(self.entity);
         self.parent = self.parent.map(&mut *map);
-        if let Some((Some(p), _)) = &mut self.old {
+        if let Some((Some(p), _, _)) = &mut self.old {
             *p = map(*p);
         }
     }
@@ -883,6 +939,39 @@ mod tests {
                 .is_err()
         );
         assert_eq!(stack.undo_len(), 0);
+    }
+
+    #[test]
+    fn reparent_keeps_the_world_transform_and_undo_the_local_one() {
+        let mut w = world();
+        let p = w
+            .spawn_bundle((
+                Name::new("P"),
+                Transform {
+                    translation: Vec3::new(10.0, 0.0, 0.0),
+                    rotation: pragma_math::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    scale: Vec3::splat(2.0),
+                },
+            ))
+            .unwrap();
+        let c = w
+            .spawn_bundle((Name::new("C"), Transform::from_xyz(2.0, 1.0, 0.0)))
+            .unwrap();
+        let before = world_of(&w, c).unwrap();
+        let mut stack = CommandStack::default();
+        let mut cx = CommandCx::new(&mut w);
+        stack
+            .execute(Box::new(Reparent::new(c, Some(p), None)), &mut cx)
+            .unwrap();
+        let after = world_of(cx.world, c).unwrap();
+        assert!((after.translation - before.translation).length() < 1e-4);
+        assert!((after.scale - before.scale).length() < 1e-4);
+        assert_ne!(
+            cx.world.get::<Transform>(c).unwrap().translation,
+            before.translation
+        );
+        stack.undo(&mut cx).unwrap();
+        assert_eq!(cx.world.get::<Transform>(c), Some(&before));
     }
 
     #[test]

@@ -11,7 +11,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 |---|---|---|---|
 | M0 | 0.0.1 | Foundation and design | ✅ |
 | M1 | 0.1.0 | The editor shell: model, commands and undo, panels, viewport contract, gizmos | 🚧 |
-| M2 | 0.2.0 | Editing and debugging: entities and components, reparenting, scenes, play mode, timeline | 📋 |
+| M2 | 0.2.0 | Editing and debugging: entities and components, reparenting, scenes, play mode, timeline | ✅ |
 
 ## M0 — Foundation and design
 
@@ -43,8 +43,8 @@ the hierarchy, moved with the gizmo, edited in the inspector, and every change u
 
 ## M2 — Editing and debugging (0.2.0)
 
-- [ ] Create, delete, duplicate entities; add and remove components from the registry
-- [ ] Reparent by drag and drop in the hierarchy
-- [ ] Scene save and load (runtime scenes, text encoding)
-- [ ] Play mode: snapshot on play, restore on stop
-- [ ] Timeline: scrub through recorded `FrameInput` (runtime record and replay)
+- [x] Create, delete, duplicate entities; add and remove components from the registry
+- [x] Reparent by drag and drop in the hierarchy
+- [x] Scene save and load (runtime scenes, text encoding)
+- [x] Play mode: snapshot on play, restore on stop
+- [x] Timeline: scrub through recorded `FrameInput` (runtime record and replay)

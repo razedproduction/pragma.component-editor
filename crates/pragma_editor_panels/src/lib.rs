@@ -1272,7 +1272,7 @@ pub fn timeline(im: &mut Im<'_>, cx: &mut PanelCx<'_>) -> Vec<(&'static str, Nod
         &format!(
             "frame {cursor} / {len}{}",
             if running {
-                format!(" → {target}")
+                format!(" · going to {target}")
             } else {
                 String::new()
             }

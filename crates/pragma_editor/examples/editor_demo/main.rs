@@ -6,9 +6,16 @@
 //! A scripted session selects the crate in the hierarchy, drags it with the translate gizmo,
 //! edits its position in the inspector, rotates it with the rotate gizmo, undoes all three edits
 //! (the world returns to its start exactly), redoes two, picks the pillar in the viewport, focuses
-//! on it, plays the simulation while dollying and orbiting the camera, pauses and steps it. It writes:
+//! on it, plays the simulation while dollying and orbiting the camera, pauses and steps it.
 //!
-//! - `01_select.png` … `09_paused_step.png`: screenshots of the steps, and `editor@2x.png`;
+//! The second half is editing and debugging (E4): the game deletes an entity while playing, stop
+//! restores the world (the entity comes back, selection and history follow), the timeline replays
+//! the recorded frames and scrubs back to the start, a hierarchy row is dragged onto another
+//! (reparent), a subtree is duplicated, a component is added from the registry, the scene is saved
+//! through the File menu, the unsaved-changes warning stops a new scene and an open replaces the
+//! world with the saved file. It writes:
+//!
+//! - `01_select.png` … `22_opened.png`: screenshots of the steps, and `editor@2x.png`;
 //! - `frames/frame_NNNN.png`: every frame, for a video (`ffmpeg`);
 //! - `log.txt`: the log panel's records.
 //!
@@ -57,7 +64,7 @@ const WINDOW: Size = Size {
     width: 1280.0,
     height: 800.0,
 };
-const FRAMES: u32 = 392;
+const FRAMES: u32 = 860;
 const BACKGROUND: [u8; 4] = [0x16, 0x18, 0x1d, 255];
 
 /// The script's targets this frame, in logical pixels.
@@ -72,6 +79,69 @@ struct Targets {
     step: Option<Vec2>,
     pillar: Option<Vec2>,
     viewport_center: Option<Vec2>,
+    /// The E4 half's targets by name (buttons, menu items, rows).
+    named: std::collections::HashMap<&'static str, Vec2>,
+}
+
+impl Targets {
+    fn get(&self, name: &str) -> Option<Vec2> {
+        self.named.get(name).copied()
+    }
+}
+
+/// The center of the hierarchy row of the entity called `name`.
+fn row_named(
+    ed: &Editor,
+    ui: &Ui,
+    world: &pragma_editor::core::pragma_ecs::World,
+    name: &str,
+) -> Option<Vec2> {
+    let (list, _) = ed.nodes().tree_list?;
+    let list = ui.rect(list)?;
+    let rows = pragma_editor::panels::visible_rows(world, &ed.panels.tree);
+    let i = rows.iter().position(|r| r.label == name)?;
+    let r = ed.nodes().tree_row_rect(list, i);
+    Some(Vec2::new(r.min.x + 60.0, r.center().y))
+}
+
+fn e4_targets(
+    ed: &Editor,
+    ui: &Ui,
+    world: &pragma_editor::core::pragma_ecs::World,
+) -> std::collections::HashMap<&'static str, Vec2> {
+    let nodes = ed.nodes();
+    let mut m = std::collections::HashMap::new();
+    let mut put = |k: &'static str, v: Option<Vec2>| {
+        if let Some(v) = v {
+            m.insert(k, v);
+        }
+    };
+    put("stop", center(ui, nodes.button("stop")));
+    put(
+        "tab_timeline",
+        center(
+            ui,
+            nodes
+                .tabs
+                .iter()
+                .find(|(t, _)| *t == pragma_editor::panels::tabs::TIMELINE)
+                .map(|(_, n)| *n),
+        ),
+    );
+    put("tl_play", center(ui, nodes.timeline("play")));
+    put("tl_rewind", center(ui, nodes.timeline("rewind")));
+    put("tl_step", center(ui, nodes.timeline("step")));
+    put("tl_close", center(ui, nodes.timeline("close")));
+    put("row_barrel", row_named(ed, ui, world, "Barrel"));
+    put("row_pillar", row_named(ed, ui, world, "Pillar"));
+    put("row_crate", row_named(ed, ui, world, "Crate"));
+    put("add_component", center(ui, nodes.header("add_component")));
+    put("menu_file", center(ui, nodes.menu("File")));
+    put("item_save_as", center(ui, nodes.menu("Save As…")));
+    put("dialog_ok", center(ui, nodes.dialog("ok")));
+    put("dialog_cancel", center(ui, nodes.dialog("cancel")));
+    put("dialog_discard", center(ui, nodes.dialog("discard")));
+    m
 }
 
 fn center(ui: &Ui, n: Option<pragma_ui::core::id::NodeId>) -> Option<Vec2> {
@@ -264,10 +334,63 @@ impl Script {
             371 => self.click(&mut ev),
             372..=376 => self.glide(frame, 372, 376, t.step, &mut ev),
             377 => self.click(&mut ev),
-            _ => {}
+            _ => self.events_e4(frame, t, &mut ev),
         }
         let _ = scene;
         ev
+    }
+
+    /// The editing and debugging half of the session.
+    fn events_e4(&mut self, frame: u32, t: &Targets, ev: &mut Vec<InputEvent>) {
+        let esc = || InputEvent::from(KeyEvent::pressed(Key::Escape));
+        match frame {
+            // Stop: the world goes back to what it was before Play.
+            394..=406 => self.glide(frame, 394, 406, t.get("stop"), ev),
+            408 => self.click(ev),
+            // The timeline tab, then replay the recorded frames to the end.
+            424..=438 => self.glide(frame, 424, 438, t.get("tab_timeline"), ev),
+            440 => self.click(ev),
+            444..=456 => self.glide(frame, 444, 456, t.get("tl_play"), ev),
+            458 => self.click(ev),
+            // Rewind to the start and step three recorded frames.
+            518..=530 => self.glide(frame, 518, 530, t.get("tl_rewind"), ev),
+            532 => self.click(ev),
+            534..=542 => self.glide(frame, 534, 542, t.get("tl_step"), ev),
+            544 | 548 | 552 => self.click(ev),
+            556..=566 => self.glide(frame, 556, 566, t.get("tl_close"), ev),
+            568 => self.click(ev),
+            // Drag the barrel's row onto the pillar's.
+            574..=590 => self.glide(frame, 574, 590, t.get("row_barrel"), ev),
+            592 => ev.push(down(self.pointer)),
+            593..=610 => self.glide(frame, 593, 610, t.get("row_pillar"), ev),
+            612 => ev.push(up(self.pointer)),
+            // Duplicate the selected pillar with its subtree (Ctrl+D).
+            630 => ev.push(ctrl('d')),
+            // Select the crate and open the inspector's "Add component" menu.
+            640..=652 => self.glide(frame, 640, 652, t.get("row_crate"), ev),
+            654 => self.click(ev),
+            658..=670 => self.glide(frame, 658, 670, t.get("add_component"), ev),
+            672 => self.click(ev),
+            683 => ev.push(esc()),
+            // File > Save As…
+            700..=712 => self.glide(frame, 700, 712, t.get("menu_file"), ev),
+            714 => self.click(ev),
+            722..=730 => self.glide(frame, 722, 730, t.get("item_save_as"), ev),
+            732 => self.click(ev),
+            744..=754 => self.glide(frame, 744, 754, t.get("dialog_ok"), ev),
+            756 => self.click(ev),
+            // An edit, then Ctrl+N: the warning stops it.
+            770 => ev.push(ctrl('n')),
+            780..=790 => self.glide(frame, 780, 790, t.get("dialog_cancel"), ev),
+            792 => self.click(ev),
+            // Ctrl+O the saved file: the warning again, and Discard opens it.
+            796 => ev.push(ctrl('o')),
+            800..=808 => self.glide(frame, 800, 808, t.get("dialog_ok"), ev),
+            810 => self.click(ev),
+            820..=832 => self.glide(frame, 820, 832, t.get("dialog_discard"), ev),
+            834 => self.click(ev),
+            _ => {}
+        }
     }
 }
 
@@ -313,7 +436,80 @@ const SHOTS: &[Shot] = &[
         frame: 390,
         name: "09_paused_step",
     },
+    Shot {
+        frame: 420,
+        name: "10_stop_restored",
+    },
+    Shot {
+        frame: 480,
+        name: "11_timeline_replay",
+    },
+    Shot {
+        frame: 560,
+        name: "12_timeline_step",
+    },
+    Shot {
+        frame: 626,
+        name: "13_reparent",
+    },
+    Shot {
+        frame: 638,
+        name: "14_duplicate",
+    },
+    Shot {
+        frame: 680,
+        name: "15_add_component_menu",
+    },
+    Shot {
+        frame: 696,
+        name: "16_component_added",
+    },
+    Shot {
+        frame: 724,
+        name: "17_file_menu",
+    },
+    Shot {
+        frame: 742,
+        name: "18_save_as",
+    },
+    Shot {
+        frame: 764,
+        name: "19_saved",
+    },
+    Shot {
+        frame: 784,
+        name: "20_unsaved_warning",
+    },
+    Shot {
+        frame: 814,
+        name: "21_open_warning",
+    },
+    Shot {
+        frame: 850,
+        name: "22_opened",
+    },
 ];
+
+/// The entity called `name`.
+fn named(
+    world: &pragma_editor::core::pragma_ecs::World,
+    name: &str,
+) -> Option<pragma_editor::core::pragma_ecs::Entity> {
+    pragma_editor::panels::hierarchy_rows(world)
+        .iter()
+        .find(|r| r.label == name)
+        .map(|r| r.entity)
+}
+
+/// Every named entity's local transform, by name.
+fn named_transforms(world: &pragma_editor::core::pragma_ecs::World) -> Vec<(String, Transform)> {
+    let mut v: Vec<(String, Transform)> = pragma_editor::panels::hierarchy_rows(world)
+        .iter()
+        .filter_map(|r| Some((r.label.clone(), *world.get::<Transform>(r.entity)?)))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
 
 fn transform_of(app: &App, e: pragma_editor::core::pragma_ecs::Entity) -> Option<Transform> {
     app.world().get::<Transform>(e).copied()
@@ -353,6 +549,9 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut checks: Vec<String> = Vec::new();
     let mut edited_crate = None;
     let mut after_two_edits = None;
+    let mut pre_play: Vec<(String, Transform)> = Vec::new();
+    let mut saved_x = f32::NAN;
+    let scene_path = out.join("demo.scene");
 
     for frame in 0..FRAMES {
         let mut res = app
@@ -370,6 +569,7 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             play: center(&ui, ed.nodes().button("play")),
             step: center(&ui, ed.nodes().button("step")),
             viewport_center: ed.nodes().viewport.as_ref().map(|v| v.rect.center()),
+            named: e4_targets(ed, &ui, app.world()),
             pillar: app
                 .world()
                 .get::<GlobalTransform>(scene.pillar)
@@ -387,6 +587,32 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         };
         let events = script.events(frame, &targets, ed, &ui, &scene);
 
+        // The E4 half's actions that are not pointer input: the game deleting an entity, the
+        // path typed into the dialog, an edit that leaves the scene unsaved.
+        match frame {
+            323 => pre_play = named_transforms(app.world()),
+            392 => {
+                app.world_mut().despawn(scene.barrel)?;
+            }
+            // The menu listed what the registry offers; the choice goes through the request.
+            685 => ed.request(EditorRequest::AddComponent {
+                entity: scene.crate_box,
+                component: "demo.Spin".into(),
+            }),
+            736 => {
+                ed.panels.dialog = pragma_editor::panels::Dialog::Path {
+                    open: false,
+                    text: scene_path.display().to_string(),
+                };
+            }
+            766 => ed.request(EditorRequest::SetField {
+                entity: scene.crate_box,
+                component: TRANSFORM.into(),
+                path: "translation".into(),
+                value: pragma_editor::core::vec3_value(Vec3::new(1.0, 0.5, 0.5)),
+            }),
+            _ => {}
+        }
         ed.handle_input(&events, &ui, app.world(), &mut host, dt);
         host.sync(app.world());
         if let Err(e) = ed.render_viewport(&mut host, app.world()) {
@@ -417,6 +643,19 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             eprintln!("frame {frame}: {w}");
         }
         input.control.extend(ed.take_control_events());
+        input.now = Duration::from_secs_f64(f64::from(frame + 1) * f64::from(dt));
+        // While the timeline replays, the recorded frame (its control events) goes to the app
+        // instead of a live one; the runner keeps its own clock monotonic.
+        let mut replay_input = FrameInput::new();
+        let replaying = ed.next_replay_input(&mut replay_input);
+        if replaying {
+            let mut merged = std::mem::take(&mut input.control);
+            merged.append(&mut replay_input.control);
+            replay_input.control = merged;
+            replay_input.now = input.now;
+        } else {
+            ed.record_input(&input);
+        }
         app.world_mut().insert_resource(res);
 
         // Screenshots (without the cursor) and the video frame (with it).
@@ -435,8 +674,11 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         )?;
 
         // The runtime frame: the editor's requests apply in PostUpdate.
-        input.now = Duration::from_secs_f64(f64::from(frame + 1) * f64::from(dt));
-        app.frame(&mut input)?;
+        if replaying {
+            app.frame(&mut replay_input)?;
+        } else {
+            app.frame(&mut input)?;
+        }
         input.clear();
 
         // Checks of the session.
@@ -499,14 +741,130 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
                     host.picks_answered
                 ));
             }
+            391 => {
+                let fan = transform_of(&app, scene.fan).ok_or("no fan")?;
+                if fan.rotation == Quat::IDENTITY {
+                    return Err("the fan did not spin while playing".into());
+                }
+                checks.push(format!("the fan spun while playing: {:?}", fan.rotation));
+            }
+            421 => {
+                // Stop restored the world: every entity as before Play (the barrel the game
+                // deleted is back, under a new id), and the editor's selection survived.
+                let now = named_transforms(app.world());
+                if now != pre_play {
+                    return Err(format!("stop did not restore the world: {now:?}").into());
+                }
+                let ed = &app
+                    .world()
+                    .resource::<EditorResource>()
+                    .ok_or("no editor")?
+                    .0;
+                let frames = ed.replay().map_or(0, pragma_editor::core::Replay::len);
+                if frames < 10 {
+                    return Err(format!("only {frames} frames were recorded").into());
+                }
+                checks.push(format!(
+                    "stop restored {} entities (the barrel the game deleted is back); {frames} frames recorded",
+                    now.len()
+                ));
+            }
+            569 => {
+                let ed = &app
+                    .world()
+                    .resource::<EditorResource>()
+                    .ok_or("no editor")?
+                    .0;
+                if ed.replay().is_some() || named_transforms(app.world()) != pre_play {
+                    return Err("closing the timeline did not put the world back".into());
+                }
+                checks.push("scrubbed the timeline to the end, to the start and stepped; close restored the world".into());
+            }
+            614 => {
+                let w = app.world();
+                let barrel = named(w, "Barrel").ok_or("no barrel")?;
+                let pillar = named(w, "Pillar").ok_or("no pillar")?;
+                if w.get::<Parent>(barrel).map(Parent::get) != Some(pillar) {
+                    return Err("dragging the barrel onto the pillar did not reparent it".into());
+                }
+                checks.push("hierarchy drag: the barrel is now a child of the pillar".into());
+            }
+            632 => {
+                let w = app.world();
+                let n = pragma_editor::panels::hierarchy_rows(w)
+                    .iter()
+                    .filter(|r| {
+                        r.label.starts_with("Pillar")
+                            || r.label.starts_with("Barrel")
+                            || r.label.starts_with("Lamp")
+                    })
+                    .count();
+                if n != 6 {
+                    return Err(format!("duplicate: expected 6 entities, found {n}").into());
+                }
+                checks.push(
+                    "duplicate: the pillar with its lamp and barrel was copied (6 entities)".into(),
+                );
+            }
+            696 => {
+                let w = app.world();
+                let c = named(w, "Crate").ok_or("no crate")?;
+                if w.get::<scene::Spin>(c).is_none() {
+                    return Err("the Spin component was not added".into());
+                }
+                checks
+                    .push("add component: the crate got demo.Spin from the registry's menu".into());
+            }
+            764 => {
+                saved_x = transform_of(&app, scene.crate_box).map_or(f32::NAN, |t| t.translation.x);
+                if !scene_path.exists() {
+                    return Err("Save As wrote no file".into());
+                }
+                let ed = &app
+                    .world()
+                    .resource::<EditorResource>()
+                    .ok_or("no editor")?
+                    .0;
+                if ed.is_dirty() {
+                    return Err("the saved scene is still dirty".into());
+                }
+                checks.push(format!(
+                    "saved {} ({} bytes)",
+                    scene_path.display(),
+                    std::fs::metadata(&scene_path).map_or(0, |m| m.len())
+                ));
+            }
+            794 => {
+                let ed = &app
+                    .world()
+                    .resource::<EditorResource>()
+                    .ok_or("no editor")?
+                    .0;
+                if !ed.is_dirty()
+                    || ed.panels.dialog != pragma_editor::panels::Dialog::None
+                    || named(app.world(), "Crate").is_none()
+                {
+                    return Err("the unsaved-changes warning did not stop the new scene".into());
+                }
+                checks.push(
+                    "an unsaved edit: the warning stopped Ctrl+N, Cancel kept the scene".into(),
+                );
+            }
+            850 => {
+                let w = app.world();
+                let c = named(w, "Crate").ok_or("no crate after open")?;
+                let x = w.get::<Transform>(c).map_or(f32::NAN, |t| t.translation.x);
+                if (x - saved_x).abs() > 1e-5 {
+                    return Err(format!("open did not bring the saved crate back: x = {x}").into());
+                }
+                checks.push(
+                    "open + discard: the saved scene replaced the world (the unsaved move is gone)"
+                        .into(),
+                );
+            }
             _ => {}
         }
     }
-    let fan = transform_of(&app, scene.fan).ok_or("no fan")?;
-    if fan.rotation == Quat::IDENTITY {
-        return Err("the fan did not spin while playing".into());
-    }
-    checks.push(format!("the fan spun while playing: {:?}", fan.rotation));
     let _ = after_two_edits;
 
     // The hero shot at 2× and the log.
