@@ -6,6 +6,11 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Changed
 
+- Dependencies: `pragma_ui` pinned to the merge of ui PR #6 (`fd6eca4`), which pins renderer R3
+  (`5497e5e`).
+
+### Changed
+
 - Reflection through the runtime's type registry (DECISIONS #13): `SetField` writes runtime
   `Value`s by component name and field path with `TypeRegistry::write_field`; `read_field`,
   `write_field`, `vec3_value` / `quat_value` and friends; `EditorRequest::SetField` takes a `path`
