@@ -48,3 +48,44 @@ the hierarchy, moved with the gizmo, edited in the inspector, and every change u
 - [x] Scene save and load (runtime scenes, text encoding)
 - [x] Play mode: snapshot on play, restore on stop
 - [x] Timeline: scrub through recorded `FrameInput` (runtime record and replay)
+
+### E4 import preparation, step 0b — stable editor identity
+
+- [x] Address selection, commands, requests, hierarchy and viewport results by scene id.
+- [x] Preserve ids on delete undo and create / duplicate redo. Restore reflected links across
+  deleted subtrees and keep selection and field history valid through play / stop.
+- [ ] Pin both runtime dependencies to a published step 0a revision and refresh the lockfile.
+
+#### Review record (2026-12-16)
+
+[Implementation diff](https://github.com/razedproduction/pragma.component-editor/compare/7362686...044d1d9)
+(local range `7362686..044d1d9` until publication). Decision #20 supersedes the remapping
+contract. This breaks the editor API, including `PickPoll::Ready`, `Overlay::selected`,
+hierarchy rows and command constructors. The engine adapter in step 0c must translate renderer
+objects to scene ids, including id zero, and assign ids to ECS spawn batches. Low-level ECS
+bounds and reflection adapters continue to take live handles.
+
+Windows x64, runtime branch `codex/runtime-scene-ids` at `1b720d1` (implementation
+`37783a7`) through an external Cargo patch. No dependency or lockfile change. The checked-in
+runtime pin `077aec1` lacks the required API and cannot build this branch on its own.
+
+- Passed formatting, workspace Clippy (all features and targets, warnings denied), rustdoc
+  (warnings denied), 65 tests and 45 doctests on Rust 1.99 and MSRV 1.88 (including all
+  targets on MSRV). Coverage includes duplicate sibling order, reparent redo, save / open,
+  two-way references, field history, repeated deletion and conflict recovery with multi-selection.
+- Workspace audit and cargo-deny passed on the pinned and patched graphs. The patched checks
+  used a temporary source copy. No unsafe sites. The existing cfg(loom) generator exception
+  and duplicate dependency warnings remain.
+- Release `editor_demo` passed twice (860 frames each, 84 recorded frames, zero warnings or
+  errors). The last run was at `c81fc76`, before the delete-only optimization. The demo
+  despawns through game code. Session tests cover the optimized command, including nested
+  list and option references and preservation of unrelated fields.
+- Local release probe, median of 13 single-root delete and undo pairs, same patched runtime.
+  Flat entities with Name and Transform, no link types. At 1,000 / 10,000 entities the base
+  measured 1.15 / 14.65 ms and `044d1d9` measured 1.11 / 14.12 ms. An earlier unfiltered
+  scan measured 37.47 ms at 10,000. These are exploratory timings, not a CI threshold.
+- Linux, hosted CI and engine integration were not run. No golden baselines changed.
+- Review question: is the scan of potentially reference-bearing components on delete acceptable
+  for large scenes? A reverse reference index would belong in runtime. Restoration assumes
+  the reflected field order and list structure follow the command stack. Unregistered and
+  read-only component references are outside the scene capture contract.
