@@ -37,18 +37,25 @@
 
 mod camera;
 mod command;
+mod entity_ops;
 mod error;
 mod gizmo;
 mod log;
 mod play;
 mod reflect;
 mod request;
+mod scene_file;
 mod selection;
+mod session;
 mod stats;
 mod viewport;
 
 pub use camera::{EditorCamera, FlyInput};
 pub use command::{CommandCx, CommandGroup, CommandStack, EditorCommand, SetField};
+pub use entity_ops::{
+    AddComponent, CreateEntity, DeleteEntities, DuplicateEntities, RemoveComponent, Reparent,
+    addable_components, default_value, removable_components,
+};
 pub use error::EditorError;
 pub use gizmo::{Gizmo, GizmoAxis, GizmoDelta, GizmoFrame, GizmoMode, GizmoSpace, Snap};
 pub use log::{LogBuffer, LogFilter, LogLayer, LogLevel, LogRecord};
@@ -58,7 +65,9 @@ pub use reflect::{
     value_quat, value_vec3, vec3_value, write_field,
 };
 pub use request::EditorRequest;
+pub use scene_file::{SceneDocument, new_scene, open_scene, save_scene};
 pub use selection::{SelectMode, Selection, SelectionChange};
+pub use session::{PlaySession, Replay};
 pub use stats::{FrameStats, StatsHistory};
 pub use viewport::{
     CameraView, Overlay, OverlayColor, OverlayLine, PickPoll, PickTicket, ViewportError,

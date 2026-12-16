@@ -94,6 +94,12 @@ impl PlayControl {
         }
     }
 
+    /// Pauses the simulation's clock without changing the state: a replay that reached its target
+    /// leaves the app paused (a recorded session may end running).
+    pub fn hold_clock(&mut self) {
+        self.events.push(ControlEvent::SetPaused(true));
+    }
+
     /// Back to editing (the clock pauses). Restoring the world from the play snapshot is M2.
     pub fn stop(&mut self) {
         if self.state != PlayState::Editing {

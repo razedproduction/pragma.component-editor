@@ -26,6 +26,7 @@ pub(crate) struct PanelStyles {
     pub badge: Arc<StyleRules>,
     pub toolbar: Arc<StyleRules>,
     pub spacer: Arc<StyleRules>,
+    pub error: Arc<StyleRules>,
 }
 
 impl PanelStyles {
@@ -74,6 +75,7 @@ impl PanelStyles {
                 .justify(Justify::Start)
                 .width(pct(100.0))),
             spacer: r(Style::new().grow(1.0)),
+            error: r(text(12.0, t.error).no_wrap()),
         }
     }
 

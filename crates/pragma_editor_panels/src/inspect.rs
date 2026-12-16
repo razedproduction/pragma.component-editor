@@ -103,6 +103,9 @@ pub fn pretty(name: &str) -> String {
     out
 }
 
+/// Labels longer than this get a tooltip with the whole label.
+const LONG_LABEL: usize = 14;
+
 struct Builder<'a> {
     world: &'a World,
     convs: Vec<(PropertyPath, Conv)>,
@@ -120,6 +123,10 @@ impl Builder<'_> {
         }
         if let Some(l) = meta.label() {
             l.clone_into(&mut p.name);
+        }
+        // The name column is narrow: a long label is cut, and the tooltip carries it whole.
+        if p.tooltip.is_none() && p.name.chars().count() > LONG_LABEL {
+            p.tooltip = Some(p.name.clone());
         }
         p
     }

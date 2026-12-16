@@ -70,21 +70,31 @@ pub mod prelude {
     pub use pragma_editor_panels::{DockNodes, PanelState};
 }
 
+use std::path::Path;
+
 use pragma_editor_core::pragma_ecs::{Entity, World};
 use pragma_editor_core::pragma_runtime::prelude::{
-    ControlEvent, GlobalTransform, Parent, RuntimeReport, Transform,
+    ControlEvent, FrameInput, GlobalTransform, Parent, RuntimeReport, Transform,
 };
 use pragma_editor_core::pragma_runtime::reflect::TypeRegistry;
+use pragma_editor_core::pragma_runtime::reflect::Value;
+use pragma_editor_core::pragma_runtime::scene::RestoreReport;
 use pragma_editor_core::{
-    CommandCx, CommandStack, EditorCamera, EditorRequest, FlyInput, FrameStats, Gizmo, GizmoDelta,
-    GizmoFrame, GizmoMode, LogBuffer, Overlay, PickPoll, PickTicket, PlayControl, SelectMode,
-    Selection, SetField, StatsHistory, TRANSFORM, ViewportError, ViewportHost, ViewportId,
-    ViewportSize, ViewportTexture, describe, quat_value, vec3_value,
+    AddComponent, CommandCx, CommandStack, CreateEntity, DeleteEntities, DuplicateEntities,
+    EditorCamera, EditorError, EditorRequest, FlyInput, FrameStats, Gizmo, GizmoDelta, GizmoFrame,
+    GizmoMode, LogBuffer, NAME, Overlay, PickPoll, PickTicket, PlayControl, PlaySession, PlayState,
+    RemoveComponent, Reparent, Replay, SceneDocument, SelectMode, Selection, SetField,
+    StatsHistory, TRANSFORM, ViewportError, ViewportHost, ViewportId, ViewportSize,
+    ViewportTexture, describe, open_scene, quat_value, save_scene, vec3_value,
 };
-use pragma_editor_panels::{DockNodes, PanelCx, PanelState};
+use pragma_editor_panels::{
+    DockNodes, DragHint, DropTarget, FileInfo, PanelCx, PanelState, TimelineInfo,
+};
 use pragma_math::{Aabb, Quat, Vec3};
 use pragma_ui::core::geometry::Vec2;
-use pragma_ui::core::input::{InputEvent, Key, KeyEvent, Modifiers, PointerButton, UserId};
+use pragma_ui::core::input::{
+    InputEvent, Key, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerPhase, UserId,
+};
 use pragma_ui::core::texture::ExternalTexture;
 use pragma_ui::prelude::{Im, Ui};
 use pragma_ui::widgets::{TextEditing, ViewportEvent};
@@ -170,6 +180,22 @@ pub struct Editor {
     drag: Vec<DragTarget>,
     overlay: Overlay,
     errors: u64,
+    document: SceneDocument,
+    session: Option<PlaySession>,
+    replay: Option<Replay>,
+    dnd: Option<Dnd>,
+}
+
+/// Frames kept by a play session's recording (10 minutes at 60 frames per second).
+const RECORDING_FRAMES: usize = 36_000;
+
+/// A drag in the hierarchy: the entity pressed, where, and the drop target under the pointer.
+#[derive(Debug, Clone, Copy)]
+struct Dnd {
+    entity: Entity,
+    start: Vec2,
+    active: bool,
+    target: Option<DropTarget>,
 }
 
 impl Default for Editor {
@@ -211,6 +237,10 @@ impl Editor {
             drag: Vec::new(),
             overlay: Overlay::default(),
             errors: 0,
+            document: SceneDocument::default(),
+            session: None,
+            replay: None,
+            dnd: None,
         }
     }
 
@@ -265,9 +295,19 @@ impl Editor {
     pub fn apply(&mut self, world: &mut World) {
         let requests = std::mem::take(&mut self.requests);
         for r in requests {
-            if let Err(e) = self.apply_one(world, r.clone()) {
+            let result = self.apply_one(world, r.clone());
+            if result.is_ok()
+                && !matches!(
+                    r,
+                    EditorRequest::Select { .. } | EditorRequest::ClearSelection
+                )
+            {
+                self.panels.notice = None;
+            }
+            if let Err(e) = result {
                 self.errors = self.errors.saturating_add(1);
                 tracing::warn!(target: LOG_TARGET, request = r.name(), "{e}");
+                self.panels.notice = Some(format!("{}: {e}", r.name()));
                 if let EditorRequest::SetField {
                     component, path, ..
                 } = &r
@@ -278,7 +318,11 @@ impl Editor {
                 }
             }
         }
-        self.selection.retain_alive(world);
+        // While the simulation runs the selection keeps entities the game despawned: the restore
+        // on stop brings them back and the selection follows.
+        if self.play.state() == PlayState::Editing {
+            self.selection.retain_alive(world);
+        }
         for change in self.selection.take_changes() {
             tracing::trace!(target: LOG_TARGET, ?change, "selection");
         }
@@ -315,11 +359,19 @@ impl Editor {
                 path,
                 value,
             } => {
+                self.check_replay_idle()?;
                 let in_group = self.history.in_group();
                 let command = SetField::new(entity, component, path, value);
                 let target = command.target();
                 let shown = describe(command.new_value());
-                self.history.execute(Box::new(command), &mut cx)?;
+                if self.play.state() == PlayState::Editing {
+                    self.history.execute(Box::new(command), &mut cx)?;
+                } else {
+                    // A live tweak while the simulation runs: it is not a step of the history
+                    // and goes away with the restore on stop (DECISIONS.md #17).
+                    let mut command = command;
+                    pragma_editor_core::EditorCommand::apply(&mut command, &mut cx)?;
+                }
                 if in_group {
                     tracing::trace!(target: LOG_TARGET, "{target} = {shown}");
                 } else {
@@ -327,34 +379,44 @@ impl Editor {
                 }
             }
             EditorRequest::BeginEdit(label) => {
-                tracing::info!(target: LOG_TARGET, "begin {label}");
-                self.history.begin_group(label)?;
+                self.check_replay_idle()?;
+                if self.play.state() == PlayState::Editing {
+                    tracing::info!(target: LOG_TARGET, "begin {label}");
+                    self.history.begin_group(label)?;
+                }
             }
             EditorRequest::EndEdit => {
-                self.history.end_group()?;
-                if let Some(l) = self.history.undo_label() {
-                    tracing::info!(
-                        target: LOG_TARGET,
-                        "end {l}: one undo step ({} in history)",
-                        self.history.undo_len()
-                    );
+                if self.play.state() == PlayState::Editing && self.history.in_group() {
+                    self.history.end_group()?;
+                    if let Some(l) = self.history.undo_label() {
+                        tracing::info!(
+                            target: LOG_TARGET,
+                            "end {l}: one undo step ({} in history)",
+                            self.history.undo_len()
+                        );
+                    }
                 }
             }
             EditorRequest::CancelEdit => {
-                self.history.cancel_group(&mut cx)?;
-                tracing::info!(target: LOG_TARGET, "edit cancelled");
+                if self.play.state() == PlayState::Editing && self.history.in_group() {
+                    self.history.cancel_group(&mut cx)?;
+                    tracing::info!(target: LOG_TARGET, "edit cancelled");
+                }
             }
             EditorRequest::Undo => {
+                self.check_editing("undo")?;
                 let label = self.history.undo_label();
                 self.history.undo(&mut cx)?;
                 tracing::info!(target: LOG_TARGET, "undo: {}", label.unwrap_or_default());
             }
             EditorRequest::Redo => {
+                self.check_editing("redo")?;
                 let label = self.history.redo_label();
                 self.history.redo(&mut cx)?;
                 tracing::info!(target: LOG_TARGET, "redo: {}", label.unwrap_or_default());
             }
             EditorRequest::Play => {
+                self.begin_play(&mut cx)?;
                 self.play.play();
                 tracing::info!(target: LOG_TARGET, "play");
             }
@@ -363,10 +425,15 @@ impl Editor {
                 tracing::info!(target: LOG_TARGET, "pause");
             }
             EditorRequest::Stop => {
-                self.play.stop();
-                tracing::info!(target: LOG_TARGET, "stop");
+                self.stop(&mut cx)?;
             }
             EditorRequest::Step(n) => {
+                if self.play.state() == PlayState::Editing {
+                    // A step from the editing state is a play session that starts paused.
+                    self.begin_play(&mut cx)?;
+                    self.play.play();
+                    self.play.pause();
+                }
                 self.play.step(n);
                 tracing::info!(target: LOG_TARGET, "step {n}");
             }
@@ -387,9 +454,306 @@ impl Editor {
             EditorRequest::SetSnap(snap) => {
                 self.gizmo.snap = snap;
             }
+            EditorRequest::NewScene { discard } => {
+                self.check_editing("new scene")?;
+                self.check_saved(discard)?;
+                pragma_editor_core::new_scene(cx.world)?;
+                self.reset_document(None);
+                tracing::info!(target: LOG_TARGET, "new scene");
+            }
+            EditorRequest::OpenScene { path, discard } => {
+                self.check_editing("open")?;
+                self.check_saved(discard)?;
+                let loaded = open_scene(cx.world, &path)?;
+                for w in &loaded.warnings {
+                    tracing::warn!(target: LOG_TARGET, "{}: {w}", path.display());
+                }
+                tracing::info!(
+                    target: LOG_TARGET,
+                    "opened {} ({} entities)",
+                    path.display(),
+                    loaded.entities.len()
+                );
+                self.reset_document(Some(path));
+            }
+            EditorRequest::SaveScene => {
+                self.check_editing("save")?;
+                let path = self
+                    .document
+                    .path()
+                    .map(Path::to_path_buf)
+                    .ok_or(EditorError::Mode("the scene has no file yet: use Save As"))?;
+                self.save_to(cx.world, path)?;
+            }
+            EditorRequest::SaveSceneAs(path) => {
+                self.check_editing("save")?;
+                self.save_to(cx.world, path)?;
+            }
+            EditorRequest::CreateEntity { parent } => {
+                self.check_editing("create")?;
+                self.history
+                    .execute(Box::new(CreateEntity::new("Entity", parent)), &mut cx)?;
+                let created = self
+                    .history
+                    .last_step()
+                    .and_then(|c| c.as_any().downcast_ref::<CreateEntity>())
+                    .and_then(CreateEntity::entity);
+                if let Some(e) = created {
+                    self.selection.select(e, SelectMode::Replace);
+                    let label = pragma_editor_panels::entity_label(cx.world, e);
+                    tracing::info!(target: LOG_TARGET, "created {label}");
+                }
+            }
+            EditorRequest::DeleteSelection => {
+                self.check_editing("delete")?;
+                let roots = self.selection.entities().to_vec();
+                if roots.is_empty() {
+                    return Ok(());
+                }
+                let command = DeleteEntities::new(cx.world, &roots)?;
+                self.history.execute(Box::new(command), &mut cx)?;
+                self.selection.clear();
+                tracing::info!(
+                    target: LOG_TARGET,
+                    "deleted {} entities (and their descendants)",
+                    roots.len()
+                );
+            }
+            EditorRequest::DuplicateSelection => {
+                self.check_editing("duplicate")?;
+                let roots = self.selection.entities().to_vec();
+                if roots.is_empty() {
+                    return Ok(());
+                }
+                let command = DuplicateEntities::new(cx.world, &roots)?;
+                self.history.execute(Box::new(command), &mut cx)?;
+                let copies = self
+                    .history
+                    .last_step()
+                    .and_then(|c| c.as_any().downcast_ref::<DuplicateEntities>())
+                    .map(DuplicateEntities::copies)
+                    .unwrap_or_default();
+                self.selection.set(&copies);
+                tracing::info!(target: LOG_TARGET, "duplicated {} entities", copies.len());
+            }
+            EditorRequest::RenameEntity { entity, name } => {
+                self.check_editing("rename")?;
+                let name = name.trim().to_owned();
+                if name.is_empty() {
+                    return Err(EditorError::InvalidValue {
+                        field: NAME.to_owned(),
+                        reason: "a name cannot be empty",
+                    });
+                }
+                let command = SetField::new(entity, NAME, "", Value::String(name.clone()));
+                self.history.execute(Box::new(command), &mut cx)?;
+                tracing::info!(target: LOG_TARGET, "renamed to {name}");
+            }
+            EditorRequest::Reparent { entity, parent } => {
+                self.check_editing("reparent")?;
+                if cx.world.get::<Parent>(entity).map(Parent::get) == parent {
+                    return Ok(());
+                }
+                self.history
+                    .execute(Box::new(Reparent::new(entity, parent, None)), &mut cx)?;
+                let label = pragma_editor_panels::entity_label(cx.world, entity);
+                tracing::info!(target: LOG_TARGET, "reparented {label}");
+            }
+            EditorRequest::AddComponent { entity, component } => {
+                self.check_editing("add a component")?;
+                let command = AddComponent::new(entity, component.clone(), None);
+                self.history.execute(Box::new(command), &mut cx)?;
+                tracing::info!(target: LOG_TARGET, "added {component}");
+            }
+            EditorRequest::RemoveComponent { entity, component } => {
+                self.check_editing("remove a component")?;
+                let command = RemoveComponent::new(entity, component.clone());
+                self.history.execute(Box::new(command), &mut cx)?;
+                tracing::info!(target: LOG_TARGET, "removed {component}");
+            }
+            EditorRequest::TimelineSeek(frame) => {
+                let report = self.replay_mut()?.seek(frame, cx.world)?;
+                self.remap_report(report);
+            }
+            EditorRequest::TimelineStep(n) => {
+                let report = self.replay_mut()?.step(n, cx.world)?;
+                self.remap_report(report);
+            }
+            EditorRequest::TimelinePause => self.replay_mut()?.pause(),
+            EditorRequest::TimelineRewind => {
+                let report = self.replay_mut()?.rewind(cx.world)?;
+                self.remap_report(Some(report));
+            }
+            EditorRequest::TimelineClose => {
+                if let Some(mut r) = self.replay.take()
+                    && !r.at_start()
+                {
+                    let report = r.rewind(cx.world)?;
+                    self.remap_report(Some(report));
+                }
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    fn replay_mut(&mut self) -> Result<&mut Replay, EditorError> {
+        if self.play.state() != PlayState::Editing {
+            return Err(EditorError::Mode("stop the simulation first"));
+        }
+        self.replay
+            .as_mut()
+            .ok_or(EditorError::NothingTo("replay: there is no recording"))
+    }
+
+    /// Edits of the world need the editing state and a world at the start of any replay.
+    fn check_editing(&self, what: &'static str) -> Result<(), EditorError> {
+        if self.play.state() != PlayState::Editing {
+            tracing::debug!(target: LOG_TARGET, "{what}: not while the simulation runs");
+            return Err(EditorError::Mode(
+                "not while the simulation runs (stop it first)",
+            ));
+        }
+        self.check_replay_idle()
+    }
+
+    fn check_replay_idle(&self) -> Result<(), EditorError> {
+        if self.replay.as_ref().is_some_and(|r| !r.at_start()) {
+            return Err(EditorError::Mode(
+                "the world is part way through a replay: rewind or close the timeline first",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_saved(&self, discard: bool) -> Result<(), EditorError> {
+        if !discard && self.is_dirty() {
+            return Err(EditorError::Mode(
+                "unsaved changes: save them or discard them",
+            ));
+        }
+        Ok(())
+    }
+
+    fn reset_document(&mut self, path: Option<std::path::PathBuf>) {
+        self.history.clear();
+        self.history.mark_clean();
+        self.selection.clear();
+        self.replay = None;
+        match path {
+            Some(p) => self.document.set_path(p),
+            None => self.document.clear_path(),
+        }
+    }
+
+    fn save_to(&mut self, world: &mut World, path: std::path::PathBuf) -> Result<(), EditorError> {
+        let warnings = save_scene(world, &path)?;
+        for w in &warnings {
+            tracing::warn!(target: LOG_TARGET, "{}: {w}", path.display());
+        }
+        tracing::info!(target: LOG_TARGET, "saved {}", path.display());
+        self.document.set_path(path);
+        self.history.mark_clean();
+        Ok(())
+    }
+
+    /// Maps the selection and the history through a restore's report (entities that came back
+    /// have new ids).
+    fn remap_report(&mut self, report: Option<RestoreReport>) {
+        let Some(report) = report else { return };
+        // The world went back to the start: the app's clock holds still until frames replay.
+        if self.play.state() == PlayState::Editing {
+            self.play.hold_clock();
+        }
+        self.selection.remap(&mut |e| report.current(e));
+        self.history.remap_entities(&mut |e| report.current(e));
+    }
+
+    /// Takes the snapshot and starts recording when the simulation starts from editing.
+    fn begin_play(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        if self.play.state() != PlayState::Editing {
+            return Ok(());
+        }
+        // A replay part way through gives the world back first, then makes way.
+        if let Some(mut r) = self.replay.take()
+            && !r.at_start()
+        {
+            let report = r.rewind(cx.world)?;
+            self.remap_report(Some(report));
+        }
+        if self.history.in_group() {
+            self.history.end_group()?;
+        }
+        self.session = Some(PlaySession::begin(cx.world, RECORDING_FRAMES)?);
+        Ok(())
+    }
+
+    /// Back to editing: the world goes back to the snapshot, and what the editor holds follows.
+    fn stop(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        if self.play.state() == PlayState::Editing {
+            return Ok(());
+        }
+        self.play.stop();
+        if let Some(session) = self.session.take() {
+            let frames = session.recorded();
+            let (report, replay) = session.end(cx.world)?;
+            tracing::info!(
+                target: LOG_TARGET,
+                "stop: restored {} entities ({} came back with new ids, {} made in play removed), {frames} frames recorded",
+                report.restored,
+                report.respawned.len(),
+                report.despawned
+            );
+            self.remap_report(Some(report));
+            self.replay = (!replay.is_empty()).then_some(replay);
+        }
+        Ok(())
+    }
+
+    /// Records the `FrameInput` the runner is about to give the app, while a play session runs
+    /// (call it after the runner filled the input and added
+    /// [`take_control_events`](Self::take_control_events), before `App::frame`).
+    pub fn record_input(&mut self, input: &FrameInput) {
+        if self.play.state() == PlayState::Editing {
+            return;
+        }
+        if let Some(s) = &mut self.session
+            && let Err(e) = s.record(input)
+        {
+            tracing::warn!(target: LOG_TARGET, "recording: {e}");
+        }
+    }
+
+    /// While a replay is going somewhere, fills `input` with the next recorded frame: the runner
+    /// gives it to the app instead of live input. `false` when there is nothing to replay.
+    pub fn next_replay_input(&mut self, input: &mut FrameInput) -> bool {
+        let Some(r) = self.replay.as_mut() else {
+            return false;
+        };
+        let served = r.next_input(input);
+        // A recording may end with the clock running: at the target the app holds still.
+        if served && !r.is_running() {
+            self.play.hold_clock();
+        }
+        served
+    }
+
+    /// The replay of the last play session, if one was recorded.
+    #[must_use]
+    pub fn replay(&self) -> Option<&Replay> {
+        self.replay.as_ref()
+    }
+
+    /// The open scene.
+    #[must_use]
+    pub fn document(&self) -> &SceneDocument {
+        &self.document
+    }
+
+    /// Whether the scene has unsaved changes.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        !self.history.is_clean()
     }
 
     /// Builds the editor's UI (menu bar, toolbar, docks) at the top level of a UI frame; the
@@ -398,6 +762,27 @@ impl Editor {
     pub fn ui(&mut self, im: &mut Im<'_>, world: &World) {
         let registry = TypeRegistry::from_world(world);
         let size = (self.viewport.size.width, self.viewport.size.height);
+        let file = FileInfo {
+            title: self.document.title(),
+            path: self.document.path().map(Path::to_path_buf),
+            dirty: self.is_dirty(),
+        };
+        let timeline = TimelineInfo {
+            recording: self
+                .session
+                .as_ref()
+                .filter(|_| self.play.state() != PlayState::Editing)
+                .map(PlaySession::recorded),
+            replay: self
+                .replay
+                .as_ref()
+                .map(|r| (r.len(), r.cursor(), r.target())),
+        };
+        let drag = self.dnd.filter(|d| d.active).map(|d| DragHint {
+            entity: d.entity,
+            target: d.target,
+        });
+        let notice = self.panels.notice.clone();
         let mut cx = PanelCx {
             world,
             registry: &registry,
@@ -409,6 +794,10 @@ impl Editor {
             stats: &self.stats,
             select_mode: select_mode(self.viewport.modifiers),
             viewport: (Self::VIEWPORT_TEXTURE, size),
+            file: &file,
+            timeline,
+            drag,
+            notice: notice.as_deref(),
             requests: &mut self.requests,
         };
         self.nodes = pragma_editor_panels::dock(im, &mut cx, &mut self.panels);
@@ -464,7 +853,10 @@ impl Editor {
                         self.key(k);
                     }
                 }
-                InputEvent::Pointer(p) => self.viewport.modifiers = p.modifiers,
+                InputEvent::Pointer(p) => {
+                    self.viewport.modifiers = p.modifiers;
+                    self.hierarchy_drag(p, ui, world);
+                }
                 _ => {}
             }
         }
@@ -482,6 +874,84 @@ impl Editor {
                 .pointer
                 .and_then(|p| host.camera_ray(&self.camera.view(), self.viewport.size, p.x, p.y));
             self.gizmo.hover(&frame, ray);
+        }
+    }
+
+    /// Reparenting by dragging a hierarchy row onto another row (a child of it) or below the rows
+    /// (the top level). The tree widget has no drag and drop, so this reads the pointer events and
+    /// the rows' rectangles (DECISIONS.md #16).
+    fn hierarchy_drag(&mut self, p: &PointerEvent, ui: &Ui, world: &World) {
+        let Some((list, _)) = self.nodes.tree_list else {
+            self.dnd = None;
+            return;
+        };
+        let Some(rect) = ui.rect(list) else {
+            self.dnd = None;
+            return;
+        };
+        let rows = pragma_editor_panels::visible_rows(world, &self.panels.tree);
+        let row_at = |at: Vec2| -> Option<Entity> {
+            if !rect.contains(at) {
+                return None;
+            }
+            rows.iter().enumerate().find_map(|(i, r)| {
+                self.nodes
+                    .tree_row_rect(rect, i)
+                    .contains(at)
+                    .then_some(r.entity)
+            })
+        };
+        match p.phase {
+            PointerPhase::Pressed(PointerButton::Primary) => {
+                self.dnd = row_at(p.position).map(|entity| Dnd {
+                    entity,
+                    start: p.position,
+                    active: false,
+                    target: None,
+                });
+            }
+            PointerPhase::Moved => {
+                let Some(mut d) = self.dnd else { return };
+                if !d.active && (p.position.x - d.start.x).hypot(p.position.y - d.start.y) > 6.0 {
+                    d.active = true;
+                }
+                if d.active {
+                    d.target = if let Some(over) = row_at(p.position) {
+                        // Not onto itself or its own descendants.
+                        let mut up = Some(over);
+                        let mut inside = false;
+                        while let Some(e) = up {
+                            if e == d.entity {
+                                inside = true;
+                                break;
+                            }
+                            up = world.get::<Parent>(e).map(Parent::get);
+                        }
+                        (!inside).then_some(DropTarget::Entity(over))
+                    } else if rect.contains(p.position) {
+                        Some(DropTarget::Root)
+                    } else {
+                        None
+                    };
+                }
+                self.dnd = Some(d);
+            }
+            PointerPhase::Released(PointerButton::Primary) => {
+                if let Some(d) = self.dnd.take()
+                    && d.active
+                    && let Some(target) = d.target
+                {
+                    self.request(EditorRequest::Reparent {
+                        entity: d.entity,
+                        parent: match target {
+                            DropTarget::Entity(e) => Some(e),
+                            DropTarget::Root => None,
+                        },
+                    });
+                }
+            }
+            PointerPhase::Left | PointerPhase::Cancelled => self.dnd = None,
+            _ => {}
         }
     }
 
@@ -511,6 +981,27 @@ impl Editor {
                 return;
             }
             match (c, ctrl, shift) {
+                ('n', true, _) => {
+                    let dirty = self.is_dirty();
+                    let mut requests = std::mem::take(&mut self.requests);
+                    self.panels.ask_new(dirty, &mut requests);
+                    self.requests = requests;
+                }
+                ('o', true, _) => {
+                    let path = self.document.path().map(Path::to_path_buf);
+                    self.panels.ask_path(true, path.as_deref());
+                }
+                ('s', true, false) => {
+                    let path = self.document.path().map(Path::to_path_buf);
+                    let mut requests = std::mem::take(&mut self.requests);
+                    self.panels.ask_save(path.as_deref(), &mut requests);
+                    self.requests = requests;
+                }
+                ('s', true, true) => {
+                    let path = self.document.path().map(Path::to_path_buf);
+                    self.panels.ask_path(false, path.as_deref());
+                }
+                ('d', true, _) => self.request(EditorRequest::DuplicateSelection),
                 ('z', true, false) => self.request(EditorRequest::Undo),
                 ('z', true, true) | ('y', true, _) => self.request(EditorRequest::Redo),
                 ('w', false, _) => {
@@ -522,7 +1013,14 @@ impl Editor {
             }
             return;
         }
+        if k.pressed && k.key == Key::Delete {
+            self.request(EditorRequest::DeleteSelection);
+            return;
+        }
         if k.pressed && k.key == Key::Escape {
+            if self.dnd.take().is_some_and(|d| d.active) {
+                return;
+            }
             if self.viewport.interaction == Interaction::Gizmo {
                 self.gizmo.release();
                 self.drag.clear();

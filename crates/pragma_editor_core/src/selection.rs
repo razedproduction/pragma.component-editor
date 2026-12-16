@@ -186,6 +186,13 @@ impl Selection {
         self.bump();
     }
 
+    /// Maps every selected entity through `map` (entities respawned under new ids after a
+    /// restore or an undo).
+    pub fn remap(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
+        let mapped: Vec<Entity> = self.entities.iter().map(|&e| map(e)).collect();
+        self.set(&mapped);
+    }
+
     /// Removes `entity` from the selection.
     pub fn deselect(&mut self, entity: Entity) {
         if self.remove_at(entity) {
