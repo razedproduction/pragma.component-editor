@@ -35,6 +35,8 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Changed
 
+- Dependencies: `pragma_ui` pinned to the head of ui PR #7 (`52ec0f6`), which pins renderer `main`
+  after its PR #6 (`0c6a5d8`, cheaper and bounded debug lines); no API change.
 - Dependencies: `pragma_ui` pinned to the merge of ui PR #6 (`fd6eca4`), which pins renderer R3
   (`5497e5e`).
 
