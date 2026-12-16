@@ -46,6 +46,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use pragma_editor::core::pragma_runtime::prelude::*;
+use pragma_editor::core::resolve;
 use pragma_editor::core::{LogFilter, LogLevel};
 use pragma_editor::prelude::*;
 use pragma_editor::{Editor, EditorModule, EditorResource};
@@ -161,7 +162,7 @@ fn tree_row(
     ed: &Editor,
     ui: &Ui,
     world: &pragma_editor::core::pragma_ecs::World,
-    e: pragma_editor::core::pragma_ecs::Entity,
+    e: pragma_editor::core::SceneId,
 ) -> Option<Vec2> {
     let (list, _) = ed.nodes().tree_list?;
     let list = ui.rect(list)?;
@@ -494,7 +495,7 @@ const SHOTS: &[Shot] = &[
 fn named(
     world: &pragma_editor::core::pragma_ecs::World,
     name: &str,
-) -> Option<pragma_editor::core::pragma_ecs::Entity> {
+) -> Option<pragma_editor::core::SceneId> {
     pragma_editor::panels::hierarchy_rows(world)
         .iter()
         .find(|r| r.label == name)
@@ -505,14 +506,21 @@ fn named(
 fn named_transforms(world: &pragma_editor::core::pragma_ecs::World) -> Vec<(String, Transform)> {
     let mut v: Vec<(String, Transform)> = pragma_editor::panels::hierarchy_rows(world)
         .iter()
-        .filter_map(|r| Some((r.label.clone(), *world.get::<Transform>(r.entity)?)))
+        .filter_map(|r| {
+            Some((
+                r.label.clone(),
+                *world.get::<Transform>(resolve(world, r.entity).ok()?)?,
+            ))
+        })
         .collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
     v
 }
 
-fn transform_of(app: &App, e: pragma_editor::core::pragma_ecs::Entity) -> Option<Transform> {
-    app.world().get::<Transform>(e).copied()
+fn transform_of(app: &App, e: pragma_editor::core::SceneId) -> Option<Transform> {
+    app.world()
+        .get::<Transform>(resolve(app.world(), e).ok()?)
+        .copied()
 }
 
 fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -572,7 +580,7 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             named: e4_targets(ed, &ui, app.world()),
             pillar: app
                 .world()
-                .get::<GlobalTransform>(scene.pillar)
+                .get::<GlobalTransform>(resolve(app.world(), scene.pillar)?)
                 .and_then(|g| world_to_ui(ed, &ui, g.translation() + Vec3::new(0.0, -0.4, 0.0))),
         };
         let gizmo = ed.gizmo_frame(app.world());
@@ -592,7 +600,8 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         match frame {
             323 => pre_play = named_transforms(app.world()),
             392 => {
-                app.world_mut().despawn(scene.barrel)?;
+                let handle = resolve(app.world(), scene.barrel)?;
+                app.world_mut().despawn(handle)?;
             }
             // The menu listed what the registry offers; the choice goes through the request.
             685 => ed.request(EditorRequest::AddComponent {
@@ -750,7 +759,7 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             }
             421 => {
                 // Stop restored the world: every entity as before Play (the barrel the game
-                // deleted is back, under a new id), and the editor's selection survived.
+                // deleted is back, with its original scene id), and the editor's selection survived.
                 let now = named_transforms(app.world());
                 if now != pre_play {
                     return Err(format!("stop did not restore the world: {now:?}").into());
@@ -784,7 +793,9 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
                 let w = app.world();
                 let barrel = named(w, "Barrel").ok_or("no barrel")?;
                 let pillar = named(w, "Pillar").ok_or("no pillar")?;
-                if w.get::<Parent>(barrel).map(Parent::get) != Some(pillar) {
+                if w.get::<Parent>(resolve(w, barrel)?).map(Parent::get)
+                    != Some(resolve(w, pillar)?)
+                {
                     return Err("dragging the barrel onto the pillar did not reparent it".into());
                 }
                 checks.push("hierarchy drag: the barrel is now a child of the pillar".into());
@@ -809,7 +820,7 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             696 => {
                 let w = app.world();
                 let c = named(w, "Crate").ok_or("no crate")?;
-                if w.get::<scene::Spin>(c).is_none() {
+                if w.get::<scene::Spin>(resolve(w, c)?).is_none() {
                     return Err("the Spin component was not added".into());
                 }
                 checks
@@ -853,7 +864,9 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             850 => {
                 let w = app.world();
                 let c = named(w, "Crate").ok_or("no crate after open")?;
-                let x = w.get::<Transform>(c).map_or(f32::NAN, |t| t.translation.x);
+                let x = w
+                    .get::<Transform>(resolve(w, c)?)
+                    .map_or(f32::NAN, |t| t.translation.x);
                 if (x - saved_x).abs() > 1e-5 {
                     return Err(format!("open did not bring the saved crate back: x = {x}").into());
                 }

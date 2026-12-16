@@ -158,8 +158,18 @@ impl Builder<'_> {
                 Property::text(label, path.clone(), s)
             }
             (TypeKind::Primitive(PrimitiveKind::Entity), Value::Entity(e)) => {
-                let name = crate::entity_label(self.world, *e);
-                Property::entity(label, path.clone(), e.to_bits(), &name).with_read_only(true)
+                let id = self.world.get::<crate::SceneId>(*e).copied();
+                let name = id.map_or_else(
+                    || "Missing".to_owned(),
+                    |id| crate::entity_label(self.world, id),
+                );
+                Property::entity(
+                    label,
+                    path.clone(),
+                    id.map_or(0, crate::SceneId::get),
+                    &name,
+                )
+                .with_read_only(true)
             }
             (TypeKind::Primitive(_), Value::I64(i)) => {
                 self.convs.push((path.clone(), Conv::I64));

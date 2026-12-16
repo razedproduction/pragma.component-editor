@@ -9,6 +9,13 @@ inspector, log, stats) and tools (viewport camera, gizmos, picking), built on
 It is a **library, not the engine**. The editor program (`pragma-editor`) is assembled in
 **pragma.engine**, which owns the integration of every component (DECISIONS #1).
 
+## Scene identity
+
+Editor targets use `SceneId` (DECISIONS #20). Assign ids to raw ECS spawns with
+`pragma_runtime::scene::assign_scene_ids` before presenting them to the editor.
+See the [integration notes](docs/architecture.md)
+for the viewport and history contracts.
+
 ## Status
 
 **0.0.1: the editor shell of stage E3 (M1) is in.** Selection, commands with undo / redo,

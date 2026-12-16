@@ -7,8 +7,8 @@
 //! UI; a click calls [`ViewportHost::request_pick`] and the answer arrives through
 //! [`ViewportHost::poll_pick`] on a later frame (a GPU read-back is asynchronous).
 
-use pragma_ecs::Entity;
 use pragma_math::{Mat4, Quat, Ray, Vec3, Vec4, scalar};
+use pragma_runtime::scene::SceneId;
 
 /// A viewport of the editor (the editor may show several views of one world).
 ///
@@ -281,7 +281,7 @@ pub struct Overlay {
     /// Lines in world space.
     pub lines: Vec<OverlayLine>,
     /// Entities drawn with a selection outline; the last is the primary.
-    pub selected: Vec<Entity>,
+    pub selected: Vec<SceneId>,
 }
 
 impl Overlay {
@@ -343,7 +343,7 @@ pub enum PickPoll {
     /// Not answered yet; poll again next frame.
     Pending,
     /// The entity under the pixel, or `None` for the background.
-    Ready(Option<Entity>),
+    Ready(Option<SceneId>),
     /// The pick was lost (the viewport resized, the device was lost); the editor drops it.
     Lost,
 }
@@ -392,7 +392,7 @@ pub enum ViewportError {
 ///
 /// ```
 /// use pragma_editor_core::*;
-/// use pragma_ecs::Entity;
+/// use pragma_runtime::scene::SceneId;
 ///
 /// /// Everything is background.
 /// #[derive(Default)]

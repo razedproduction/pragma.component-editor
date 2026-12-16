@@ -76,7 +76,7 @@ pub trait ViewportHost {
     /// Which entity is at pixel (x, y) of the last rendered frame: answered later.
     fn request_pick(&mut self, viewport: ViewportId, x: u32, y: u32)
         -> Result<PickTicket, ViewportError>;
-    /// Pending | Ready(Option<Entity>) | Lost; a ready answer is returned once.
+    /// Pending | Ready(Option<SceneId>) | Lost; a ready answer is returned once.
     fn poll_pick(&mut self, ticket: PickTicket) -> PickPoll;
     /// The world ray through pixel (x, y); default `CameraView::ray`.
     fn camera_ray(&self, camera: &CameraView, size: ViewportSize, x: f32, y: f32) -> Option<Ray>;
@@ -86,7 +86,7 @@ pub trait ViewportHost {
 - `CameraView { position, rotation, fov_y, near, far }`: right-handed, `-Z` forward, `+Y` up;
   `view()`, `projection(size)` (`Mat4::perspective_rh`, depth 0..1), `ray`, `project`,
   `world_per_pixel`.
-- `Overlay { lines: Vec<OverlayLine { a, b, color, on_top }>, selected: Vec<Entity> }`: lines in
+- `Overlay { lines: Vec<OverlayLine { a, b, color, on_top }>, selected: Vec<SceneId> }`: lines in
   world space (gizmo lines `on_top`, grid depth-tested); `selected` for the outline pass, the
   last one primary.
 - `ViewportError`: `ZeroSize`, `UnknownViewport`, `OutOfBounds`, `DeviceLost`, `Backend`.
@@ -116,25 +116,32 @@ exponentially, and focuses on bounds smoothly.
 |---|---|
 | `render(.., size, camera, overlay)` | `add_render_texture(w, h)` once, `resize_render_texture` when `size` changes (the scene view node's physical size); a camera with `RenderTarget::Texture(id)` and `CameraView::view()` / `projection(size)`; `bridge.set_external(Editor::VIEWPORT_TEXTURE, Some(UiTexture::Asset(id)))` |
 | `overlay.lines` | the renderer's debug lines (`on_top`: no depth test) |
-| `overlay.selected` | `set_outline(0, Outline::new(ids, color))` with `ids = entity.to_bits()` (the last entity primary: a second group with another color), `clear_outline` when empty |
+| `overlay.selected` | `set_outline(0, Outline::new(ids, color))` with renderer ids resolved from scene ids (the last entity primary: a second group with another color), `clear_outline` when empty |
 | `request_pick(x, y)` | `pick(target, x, y)` → `PickRequest`; keep `PickTicket ↔ PickRequest` |
-| `poll_pick(ticket)` | `FrameReport::picks`: `PickResult { object: Option<NonZeroU64> }` → `Entity::from_bits(object)`; a texture resize → `Lost` |
+| `poll_pick(ticket)` | `FrameReport::picks`: `PickResult { object: Option<NonZeroU64> }` → corresponding `SceneId`; a texture resize → `Lost` |
 | `camera_ray` | the default (`CameraView::ray`) as long as the camera uses `CameraView`'s matrices |
 
-`MeshInstance::object` should be `entity.to_bits()` so a pick maps back without a table.
+Keep the association between each nonzero renderer object and its scene id for the picked
+frame. Scene id zero is valid. Resolve ids through `resolve_scene_id` for current ECS access.
+Discard pending picks on document replacement.
 
-## Entities, scenes, play mode and the timeline (DECISIONS #15–#18)
+## Entities, scenes, play mode and the timeline (DECISIONS #15–#18, #20)
 
-- **Entity commands** (`CreateEntity`, `DeleteEntities`, `DuplicateEntities`, `Reparent`,
-  `AddComponent`, `RemoveComponent`) run on the same stack. A subtree is kept as runtime scene
-  data; what comes back after an undo has **new entity ids**, so a command reports `(old, new)`
-  pairs (`CommandCx::remapped`) and the stack, and the selection, map through them.
+- **Identity**. Use `spawn_scene_entity`, or call `assign_scene_ids` after a raw ECS spawn batch
+  before exposing the world to the editor. Hierarchy keys, selection, drags, requests, history
+  and viewport picks use `SceneId`. Bounds callbacks and low-level registry functions receive
+  current ECS handles. A failed command lookup returns `MissingSceneId`.
+- **History**. Create allocates once. Duplicate uses `Fresh` once and captures the resulting
+  ids. Redo and delete undo instantiate with `Preserve`. Field and component commands encode
+  reflected references in stored values as scene ids and resolve them for writes. Delete scans
+  writable registered components for links across the subtree boundary. Undo patches only
+  those entity slots in reflection order and restores the original selection. As with other
+  history operations, component structure must be edited through the command stack.
 - **Scenes**: the whole world as the runtime's scene text; the document's clean point is the
   history's (`mark_clean`); New / Open need `discard: true` with unsaved changes (the File menu
   asks first).
 - **Play**: Play (or Step) from editing takes a `Snapshot` and starts a `Recorder`; the history is
-  frozen until Stop restores the snapshot and maps the selection and the history through the
-  `RestoreReport`.
+  frozen until Stop restores the snapshot. Selection and history retain their scene ids.
 - **Timeline**: after Stop the `Replay` holds the recording and a snapshot of the restored world;
   seek / step / play move its target and the runner feeds `Editor::next_replay_input` to the app;
   seeking backwards restores the start. Edits wait until the cursor is back at frame 0 (or the

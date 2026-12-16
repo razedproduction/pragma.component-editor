@@ -16,6 +16,7 @@
 use pragma_editor::core::pragma_ecs::{Entity, Query, World};
 use pragma_editor::core::pragma_runtime::prelude::GlobalTransform;
 use pragma_editor::core::pragma_runtime::prelude::{Name, Transform, TypeRegistry, set_parent};
+use pragma_editor::core::{SceneId, resolve};
 use pragma_editor::prelude::*;
 use pragma_editor::{Editor, LOG_TARGET};
 use pragma_math::{Aabb, Vec3};
@@ -27,7 +28,7 @@ use tracing_subscriber::layer::SubscriberExt;
 /// Answers picks by casting the camera ray against unit boxes at the entities' translations.
 #[derive(Default)]
 struct RayHost {
-    boxes: Vec<(Entity, Aabb)>,
+    boxes: Vec<(SceneId, Aabb)>,
     camera: Option<CameraView>,
     size: ViewportSize,
     next: u64,
@@ -38,10 +39,10 @@ struct RayHost {
 impl RayHost {
     fn sync(&mut self, world: &World) {
         self.boxes.clear();
-        if let Ok(mut q) = Query::<(Entity, &Transform)>::new()
+        if let Ok(mut q) = Query::<(&SceneId, &Transform)>::new()
             && let Ok(it) = q.iter(world)
         {
-            for (e, t) in it {
+            for (&e, t) in it {
                 self.boxes.push((
                     e,
                     Aabb::from_center_half_extents(t.translation, Vec3::splat(0.5)),
@@ -113,7 +114,7 @@ struct Session {
     pool: ThreadPool,
     host: RayHost,
     frame: u32,
-    entities: Vec<Entity>,
+    entities: Vec<SceneId>,
 }
 
 fn hash_world(world: &World) -> Vec<(Entity, [u32; 10], Option<String>)> {
@@ -166,6 +167,11 @@ impl Session {
             })
             .collect();
         set_parent(&mut world, entities[2], entities[1]).unwrap();
+        pragma_editor::core::pragma_runtime::scene::assign_scene_ids(&mut world).unwrap();
+        let entities = entities
+            .into_iter()
+            .map(|e| *world.get::<SceneId>(e).unwrap())
+            .collect();
         let mut editor = Editor::new();
         editor.camera = EditorCamera::new(Vec3::new(0.0, 0.5, 0.0), 30.0, -25.0, 10.0);
         let mut s = Self {
@@ -256,7 +262,7 @@ impl Session {
     }
 
     /// The middle-left of a hierarchy row.
-    fn row(&self, e: Entity) -> Vec2 {
+    fn row(&self, e: SceneId) -> Vec2 {
         let (list, _) = self.editor.nodes().tree_list.expect("tree");
         let list = self.rect(Some(list));
         let rows = pragma_editor::panels::hierarchy_rows(&self.world);
@@ -282,7 +288,7 @@ impl Session {
 
     fn translation(&self, i: usize) -> Vec3 {
         self.world
-            .get::<Transform>(self.entities[i])
+            .get::<Transform>(resolve(&self.world, self.entities[i]).unwrap())
             .unwrap()
             .translation
     }
@@ -534,13 +540,13 @@ impl Session {
         self.click(r.center());
     }
 
-    fn name(&self, e: Entity) -> String {
+    fn name(&self, e: SceneId) -> String {
         self.world
-            .get::<Name>(e)
+            .get::<Name>(resolve(&self.world, e).unwrap())
             .map_or(String::new(), |n| n.as_str().to_owned())
     }
 
-    fn by_name(&self, name: &str) -> Option<Entity> {
+    fn by_name(&self, name: &str) -> Option<SceneId> {
         pragma_editor::panels::hierarchy_rows(&self.world)
             .iter()
             .find(|r| r.label == name)
@@ -591,16 +597,23 @@ fn scenes_save_open_and_track_unsaved_changes() {
         discard: false,
     });
     let crate_box = s.by_name("Crate").unwrap();
+    assert_eq!(crate_box, s.entities[0]);
     assert_eq!(
-        s.world.get::<Transform>(crate_box).unwrap().translation.x,
+        s.world
+            .get::<Transform>(resolve(&s.world, crate_box).unwrap())
+            .unwrap()
+            .translation
+            .x,
         4.0
     );
     let lamp = s.by_name("Lamp").unwrap();
     let pillar = s.by_name("Pillar").unwrap();
     assert_eq!(
         s.world
-            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(lamp)
-            .map(|p| p.get()),
+            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(
+                resolve(&s.world, lamp).unwrap()
+            )
+            .and_then(|p| s.world.get::<SceneId>(p.get()).copied()),
         Some(pillar)
     );
     assert!(!s.editor.is_dirty());
@@ -660,14 +673,18 @@ fn unsaved_changes_warning_and_the_path_dialog_drive_the_file_menu() {
     assert_eq!(s.editor.panels.dialog, Dialog::None);
     let crate_box = s.by_name("Crate").unwrap();
     assert_eq!(
-        s.world.get::<Transform>(crate_box).unwrap().translation.x,
+        s.world
+            .get::<Transform>(resolve(&s.world, crate_box).unwrap())
+            .unwrap()
+            .translation
+            .x,
         3.0
     );
     let _ = std::fs::remove_file(path);
 }
 
 #[test]
-fn play_restores_the_world_and_remaps_selection_and_history() {
+fn play_restores_the_world_and_preserves_selection_and_history() {
     let mut s = Session::e4();
     let barrel = s.entities[3];
     // An undo step that holds the barrel, and the barrel selected.
@@ -686,7 +703,8 @@ fn play_restores_the_world_and_remaps_selection_and_history() {
     s.request(EditorRequest::Play);
     assert_eq!(s.editor.play.state(), PlayState::Playing);
     // The simulation: moves the crate, deletes the barrel, makes an entity.
-    s.world.despawn(barrel).unwrap();
+    let old = resolve(&s.world, barrel).unwrap();
+    s.world.despawn(old).unwrap();
     let extra = s
         .world
         .spawn_bundle((Name::new("Bullet"), Transform::IDENTITY))
@@ -711,12 +729,12 @@ fn play_restores_the_world_and_remaps_selection_and_history() {
     assert_eq!(s.editor.errors(), errors + 3);
     s.request(EditorRequest::Stop);
     assert_eq!(s.editor.play.state(), PlayState::Editing);
-    // Back as it was: the crate where it was, the bullet gone, the barrel back under a new id
+    // Back as it was: the crate where it was, the bullet gone, the barrel back with its original scene id
     // with the selection and the undo step following it.
     assert!(!s.world.contains(extra));
-    assert!(!s.world.contains(barrel));
+    assert!(!s.world.contains(old));
     let barrel2 = s.by_name("Barrel").unwrap();
-    assert_ne!(barrel2, barrel);
+    assert_eq!(barrel2, barrel);
     assert_eq!(s.editor.selection.entities(), &[barrel2]);
     let after: Vec<_> = hash_world(&s.world)
         .into_iter()
@@ -731,7 +749,11 @@ fn play_restores_the_world_and_remaps_selection_and_history() {
     assert!(!s.editor.is_dirty() || steps > 0);
     s.request(EditorRequest::Undo);
     assert_eq!(
-        s.world.get::<Transform>(barrel2).unwrap().translation.x,
+        s.world
+            .get::<Transform>(resolve(&s.world, barrel2).unwrap())
+            .unwrap()
+            .translation
+            .x,
         3.0
     );
     // The recording of the session is there to scrub.
@@ -780,8 +802,10 @@ fn entity_operations_are_undoable() {
         .entity;
     assert_eq!(
         s.world
-            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(copy_lamp)
-            .map(|p| p.get()),
+            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(
+                resolve(&s.world, copy_lamp).unwrap()
+            )
+            .and_then(|p| s.world.get::<SceneId>(p.get()).copied()),
         Some(copy)
     );
     // Delete the original pillar (and its lamp), then undo everything back to the start.
@@ -792,7 +816,9 @@ fn entity_operations_are_undoable() {
     s.request(EditorRequest::DeleteSelection);
     assert_eq!(count(&s), 5);
     assert!(s.editor.selection.is_empty());
-    for _ in 0..4 {
+    s.request(EditorRequest::Undo);
+    assert_eq!(s.editor.selection.primary(), Some(s.entities[1]));
+    for _ in 0..3 {
         s.request(EditorRequest::Undo);
     }
     assert_eq!(s.editor.history.undo_len(), 0);
@@ -819,10 +845,12 @@ fn entity_operations_are_undoable() {
 fn hierarchy_drag_reparents_and_undo_puts_it_back() {
     let mut s = Session::e4();
     let (crate_box, barrel, pillar) = (s.entities[0], s.entities[3], s.entities[1]);
-    let parent_of = |s: &Session, e: Entity| {
+    let parent_of = |s: &Session, e: SceneId| {
         s.world
-            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(e)
-            .map(|p| p.get())
+            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(
+                resolve(&s.world, e).unwrap(),
+            )
+            .and_then(|p| s.world.get::<SceneId>(p.get()).copied())
     };
     // Drag the barrel row onto the pillar row.
     let (from, to) = (s.row(barrel), s.row(pillar));
@@ -832,11 +860,16 @@ fn hierarchy_drag_reparents_and_undo_puts_it_back() {
     // The pillar's lamp comes first; the barrel is its last child.
     let kids = s
         .world
-        .get::<pragma_editor::core::pragma_runtime::prelude::Children>(pillar)
+        .get::<pragma_editor::core::pragma_runtime::prelude::Children>(
+            resolve(&s.world, pillar).unwrap(),
+        )
         .unwrap()
         .as_slice()
         .to_vec();
-    assert_eq!(kids, [s.entities[2], barrel]);
+    assert_eq!(
+        kids,
+        [s.entities[2], barrel].map(|id| resolve(&s.world, id).unwrap())
+    );
     s.request(EditorRequest::Undo);
     assert_eq!(parent_of(&s, barrel), None);
     // Dragging onto a descendant is refused by the editor: nothing happens.
@@ -862,7 +895,7 @@ fn components_are_added_from_the_registry_and_removed_with_undo() {
         mode: SelectMode::Replace,
     });
     // The inspector's menu lists what the registry offers and the entity lacks.
-    let addable = pragma_editor::core::addable_components(&s.world, e);
+    let addable = pragma_editor::core::addable_components(&s.world, resolve(&s.world, e).unwrap());
     assert!(addable.contains(&"game.Health".to_owned()), "{addable:?}");
     assert!(!addable.contains(&TRANSFORM.to_owned()));
     let add = s.editor.nodes().header("add_component").unwrap();
@@ -873,7 +906,7 @@ fn components_are_added_from_the_registry_and_removed_with_undo() {
         component: "game.Health".into(),
     });
     assert_eq!(
-        s.world.get::<Health>(e),
+        s.world.get::<Health>(resolve(&s.world, e).unwrap()),
         Some(&Health {
             current: 0.0,
             max: 0.0
@@ -895,19 +928,38 @@ fn components_are_added_from_the_registry_and_removed_with_undo() {
         entity: e,
         component: "game.Health".into(),
     });
-    assert!(s.world.get::<Health>(e).is_none());
+    assert!(
+        s.world
+            .get::<Health>(resolve(&s.world, e).unwrap())
+            .is_none()
+    );
     s.request(EditorRequest::Undo);
-    assert_eq!(s.world.get::<Health>(e).map(|h| h.max), Some(10.0));
+    assert_eq!(
+        s.world
+            .get::<Health>(resolve(&s.world, e).unwrap())
+            .map(|h| h.max),
+        Some(10.0)
+    );
     s.request(EditorRequest::Undo);
     s.request(EditorRequest::Undo);
-    assert!(s.world.get::<Health>(e).is_none());
+    assert!(
+        s.world
+            .get::<Health>(resolve(&s.world, e).unwrap())
+            .is_none()
+    );
 }
 
 #[test]
 fn timeline_scrubs_the_recorded_frames_from_the_start_snapshot() {
     let mut s = Session::e4();
     let crate_box = s.entities[0];
-    let x = |s: &Session| s.world.get::<Transform>(crate_box).unwrap().translation.x;
+    let x = |s: &Session| {
+        s.world
+            .get::<Transform>(resolve(&s.world, crate_box).unwrap())
+            .unwrap()
+            .translation
+            .x
+    };
     // The timeline sits in the tab next to the log.
     let tab = s
         .editor
@@ -925,7 +977,7 @@ fn timeline_scrubs_the_recorded_frames_from_the_start_snapshot() {
         input.control.extend(s.editor.take_control_events());
         s.editor.record_input(&input);
         s.world
-            .get_mut::<Transform>(crate_box)
+            .get_mut::<Transform>(resolve(&s.world, crate_box).unwrap())
             .unwrap()
             .translation
             .x += 1.0;
@@ -940,7 +992,7 @@ fn timeline_scrubs_the_recorded_frames_from_the_start_snapshot() {
         let mut input = FrameInput::new();
         while s.editor.next_replay_input(&mut input) {
             s.world
-                .get_mut::<Transform>(crate_box)
+                .get_mut::<Transform>(resolve(&s.world, crate_box).unwrap())
                 .unwrap()
                 .translation
                 .x += 1.0;
@@ -981,4 +1033,99 @@ fn timeline_scrubs_the_recorded_frames_from_the_start_snapshot() {
     // Back to editing: an edit is a step of the history again.
     s.move_crate(1.5);
     assert_eq!(s.editor.history.undo_len(), 1);
+}
+
+#[derive(Debug, Clone, PartialEq, Reflect)]
+#[reflect(name = "game.Link")]
+struct Link {
+    target: Entity,
+}
+
+#[test]
+fn delete_restores_references_across_the_subtree_boundary() {
+    let mut s = Session::e4();
+    TypeRegistry::update(&mut s.world, |r| r.register_component::<Link>()).unwrap();
+    let outside = resolve(&s.world, s.entities[0]).unwrap();
+    let child = s.entities[2];
+    let original = resolve(&s.world, child).unwrap();
+    s.world.insert(outside, Link { target: original }).unwrap();
+    s.world.insert(original, Link { target: outside }).unwrap();
+    s.request(EditorRequest::Select {
+        entity: s.entities[1],
+        mode: SelectMode::Replace,
+    });
+    s.request(EditorRequest::DeleteSelection);
+    for _ in 0..2 {
+        assert!(resolve(&s.world, child).is_err());
+        s.request(EditorRequest::Undo);
+        let live = resolve(&s.world, child).unwrap();
+        assert_ne!(original, live);
+        assert_eq!(s.world.get::<Link>(outside).unwrap().target, live);
+        assert_eq!(s.world.get::<Link>(live).unwrap().target, outside);
+        s.request(EditorRequest::Redo);
+    }
+}
+
+#[test]
+fn field_history_resolves_references_after_target_respawn() {
+    let mut s = Session::e4();
+    TypeRegistry::update(&mut s.world, |r| r.register_component::<Link>()).unwrap();
+    let owner = s.entities[0];
+    let outside = resolve(&s.world, owner).unwrap();
+    let target = s.entities[1];
+    let original = resolve(&s.world, target).unwrap();
+    s.world.insert(outside, Link { target: original }).unwrap();
+    s.request(EditorRequest::SetField {
+        entity: owner,
+        component: "game.Link".into(),
+        path: "target".into(),
+        value: pragma_editor::core::pragma_runtime::reflect::Value::Entity(outside),
+    });
+    assert_eq!(s.world.get::<Link>(outside).unwrap().target, outside);
+    s.request(EditorRequest::Select {
+        entity: target,
+        mode: SelectMode::Replace,
+    });
+    s.request(EditorRequest::DeleteSelection);
+    s.request(EditorRequest::Undo);
+    s.request(EditorRequest::Undo);
+    let live = resolve(&s.world, target).unwrap();
+    assert_ne!(original, live);
+    assert_eq!(s.world.get::<Link>(outside).unwrap().target, live);
+    s.request(EditorRequest::Redo);
+    assert_eq!(s.world.get::<Link>(outside).unwrap().target, outside);
+}
+
+#[test]
+fn delete_conflict_keeps_undo_and_restores_multi_selection_on_retry() {
+    let mut s = Session::e4();
+    let parent = s.entities[1];
+    let child = s.entities[2];
+    s.request(EditorRequest::Select {
+        entity: parent,
+        mode: SelectMode::Replace,
+    });
+    s.request(EditorRequest::Select {
+        entity: child,
+        mode: SelectMode::Add,
+    });
+    s.request(EditorRequest::DeleteSelection);
+    assert!(s.editor.selection.is_empty());
+    let conflicting = s
+        .world
+        .spawn_bundle((child, Name::new("Occupant")))
+        .unwrap();
+    pragma_editor::core::pragma_runtime::scene::assign_scene_ids(&mut s.world).unwrap();
+    let errors = s.editor.errors();
+    s.request(EditorRequest::Undo);
+    assert_eq!(s.editor.errors(), errors + 1);
+    assert_eq!(s.editor.history.undo_len(), 1);
+    assert!(resolve(&s.world, parent).is_err());
+    assert_eq!(resolve(&s.world, child).unwrap(), conflicting);
+    pragma_editor::core::pragma_runtime::scene::despawn_scene_entity(&mut s.world, conflicting)
+        .unwrap();
+    s.request(EditorRequest::Undo);
+    assert_eq!(s.editor.selection.entities(), &[parent, child]);
+    assert_eq!(s.name(child), "Lamp");
+    assert_eq!(s.editor.history.undo_len(), 0);
 }

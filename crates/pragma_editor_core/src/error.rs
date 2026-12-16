@@ -16,6 +16,9 @@ pub enum EditorError {
     /// The entity is not in the world (despawned since it was selected or recorded).
     #[error("entity {0:?} is not in the world")]
     MissingEntity(Entity),
+    /// No live entity for this scene id.
+    #[error("missing scene id {0:?}")]
+    MissingSceneId(crate::SceneId),
     /// The type registry refused: an unknown component or path, a missing component, a
     /// read-only field, a value out of range or of the wrong type.
     #[error("reflect: {0}")]

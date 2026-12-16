@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use pragma_ecs::Entity;
+use pragma_runtime::scene::SceneId;
 
 use pragma_runtime::reflect::Value;
 
@@ -22,7 +22,7 @@ pub enum EditorRequest {
     /// Select an entity.
     Select {
         /// The entity.
-        entity: Entity,
+        entity: SceneId,
         /// Replace, add or toggle.
         mode: SelectMode,
     },
@@ -31,7 +31,7 @@ pub enum EditorRequest {
     /// Set a field (a [`SetField`](crate::SetField) command).
     SetField {
         /// The entity.
-        entity: Entity,
+        entity: SceneId,
         /// The component's stable name (`"pragma.Transform"`).
         component: String,
         /// The field path (`"translation"`, `"a.b[2].c"`; `""` for the whole component).
@@ -84,7 +84,7 @@ pub enum EditorRequest {
     /// Create an empty entity, optionally under a parent; it becomes the selection.
     CreateEntity {
         /// The parent, or a root.
-        parent: Option<Entity>,
+        parent: Option<SceneId>,
     },
     /// Delete the selected entities with their descendants.
     DeleteSelection,
@@ -93,28 +93,28 @@ pub enum EditorRequest {
     /// Rename an entity.
     RenameEntity {
         /// The entity.
-        entity: Entity,
+        entity: SceneId,
         /// The new name.
         name: String,
     },
     /// Move an entity under another one, or to the top level.
     Reparent {
         /// The entity.
-        entity: Entity,
+        entity: SceneId,
         /// The new parent, or `None` for a root.
-        parent: Option<Entity>,
+        parent: Option<SceneId>,
     },
     /// Add a component (by stable name) with its default value.
     AddComponent {
         /// The entity.
-        entity: Entity,
+        entity: SceneId,
         /// The component's stable name.
         component: String,
     },
     /// Remove a component (by stable name).
     RemoveComponent {
         /// The entity.
-        entity: Entity,
+        entity: SceneId,
         /// The component's stable name.
         component: String,
     },

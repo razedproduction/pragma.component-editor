@@ -9,10 +9,10 @@
 use std::any::Any;
 use std::collections::VecDeque;
 
-use pragma_ecs::{Entity, World};
+use pragma_ecs::World;
+use pragma_runtime::scene::SceneId;
 
 use pragma_runtime::reflect::Value;
-use pragma_runtime::scene::map_entities;
 
 use crate::{EditorError, describe, write_field};
 
@@ -21,31 +21,12 @@ use crate::{EditorError, describe, write_field};
 pub struct CommandCx<'a> {
     /// The edited world.
     pub world: &'a mut World,
-    remaps: Vec<(Entity, Entity)>,
 }
 
 impl<'a> CommandCx<'a> {
     /// A context.
     pub fn new(world: &'a mut World) -> Self {
-        Self {
-            world,
-            remaps: Vec::new(),
-        }
-    }
-
-    /// Reports that the entity `old` is now `new`: a command that respawned entities (undoing a
-    /// delete, redoing a create) calls it for each, because the ECS cannot spawn an entity under
-    /// a given id. The history, the selection and every other holder of ids map through these
-    /// pairs ([`CommandStack::remap_entities`]).
-    pub fn remapped(&mut self, old: Entity, new: Entity) {
-        if old != new {
-            self.remaps.push((old, new));
-        }
-    }
-
-    /// The `(old, new)` pairs reported since the last call.
-    pub fn take_remaps(&mut self) -> Vec<(Entity, Entity)> {
-        std::mem::take(&mut self.remaps)
+        Self { world }
     }
 }
 
@@ -110,12 +91,6 @@ pub trait EditorCommand: Send + Sync + 'static {
         false
     }
 
-    /// Maps every entity the command holds through `map` (entities respawned under new ids, see
-    /// [`CommandCx::remapped`]). The default holds none.
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        let _ = map;
-    }
-
     /// The command as `Any`, for [`merge`](Self::merge).
     fn as_any(&self) -> &dyn Any;
 }
@@ -143,12 +118,14 @@ impl core::fmt::Debug for dyn EditorCommand {
 /// let mut world = World::new();
 /// TypeRegistry::update(&mut world, |r| r.register_component::<Transform>())?;
 /// let e = world.spawn_bundle((Transform::IDENTITY,))?;
+/// pragma_editor_core::pragma_runtime::scene::assign_scene_ids(&mut world)?;
+/// let id = *world.get::<pragma_editor_core::SceneId>(e).ok_or("missing id")?;
 /// let mut stack = CommandStack::new(100);
 /// let mut cx = CommandCx::new(&mut world);
 /// stack.begin_group("Move")?;
 /// for x in 1..=10 {
 ///     let v = vec3_value(Vec3::new(x as f32, 0.0, 0.0));
-///     stack.execute(Box::new(SetField::new(e, TRANSFORM, "translation", v)), &mut cx)?;
+///     stack.execute(Box::new(SetField::new(id, TRANSFORM, "translation", v)), &mut cx)?;
 /// }
 /// stack.end_group()?;
 /// assert_eq!(stack.undo_len(), 1);
@@ -158,7 +135,7 @@ impl core::fmt::Debug for dyn EditorCommand {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetField {
-    entity: Entity,
+    entity: SceneId,
     component: String,
     path: String,
     old: Option<Value>,
@@ -170,7 +147,7 @@ impl SetField {
     /// of `entity` to `value`.
     #[must_use]
     pub fn new(
-        entity: Entity,
+        entity: SceneId,
         component: impl Into<String>,
         path: impl Into<String>,
         value: Value,
@@ -186,7 +163,7 @@ impl SetField {
 
     /// The entity.
     #[must_use]
-    pub fn entity(&self) -> Entity {
+    pub fn entity(&self) -> SceneId {
         self.entity
     }
 
@@ -202,13 +179,13 @@ impl SetField {
         &self.path
     }
 
-    /// The value before the first apply (`None` until then).
+    /// The value before the first apply (`None` until then), with scene-encoded references.
     #[must_use]
     pub fn old(&self) -> Option<&Value> {
         self.old.as_ref()
     }
 
-    /// The value set.
+    /// The value set. After apply, entity references use scene ids as in scene data.
     #[must_use]
     pub fn new_value(&self) -> &Value {
         &self.new
@@ -229,20 +206,49 @@ impl SetField {
     }
 }
 
+// Use the runtime scene encoding for nested entity references in history.
+pub(crate) fn encode_refs(world: &World, value: &mut Value) {
+    pragma_runtime::scene::map_entities(value, &mut |e| {
+        world
+            .get::<SceneId>(e)
+            .map_or(pragma_runtime::scene::DANGLING, |id| {
+                pragma_ecs::Entity::from_bits(id.get())
+            })
+    });
+}
+
+pub(crate) fn decode_refs(world: &World, value: &Value) -> Value {
+    let mut live = value.clone();
+    pragma_runtime::scene::map_entities(&mut live, &mut |e| {
+        pragma_runtime::scene::resolve_scene_id(world, SceneId(e.to_bits()))
+            .unwrap_or(pragma_runtime::scene::DANGLING)
+    });
+    live
+}
+
 impl EditorCommand for SetField {
     fn label(&self) -> String {
         format!("Set {} = {}", self.target(), describe(&self.new))
     }
 
     fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        let old = write_field(
+        let decoded;
+        let value = if self.old.is_some() {
+            decoded = decode_refs(cx.world, &self.new);
+            &decoded
+        } else {
+            &self.new
+        };
+        let mut old = write_field(
             cx.world,
-            self.entity,
+            crate::resolve(cx.world, self.entity)?,
             &self.component,
             &self.path,
-            &self.new,
+            value,
         )?;
         if self.old.is_none() {
+            encode_refs(cx.world, &mut old);
+            encode_refs(cx.world, &mut self.new);
             self.old = Some(old);
         }
         Ok(())
@@ -250,7 +256,14 @@ impl EditorCommand for SetField {
 
     fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
         let old = self.old.as_ref().ok_or(EditorError::NothingTo("revert"))?;
-        write_field(cx.world, self.entity, &self.component, &self.path, old).map(|_| ())
+        write_field(
+            cx.world,
+            crate::resolve(cx.world, self.entity)?,
+            &self.component,
+            &self.path,
+            &decode_refs(cx.world, old),
+        )
+        .map(|_| ())
     }
 
     fn merge(&mut self, next: &dyn EditorCommand) -> bool {
@@ -261,14 +274,6 @@ impl EditorCommand for SetField {
             }
             _ => false,
         }
-    }
-
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        self.entity = map(self.entity);
-        if let Some(old) = &mut self.old {
-            map_entities(old, map);
-        }
-        map_entities(&mut self.new, map);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -345,12 +350,6 @@ impl EditorCommand for CommandGroup {
             }
         }
         Ok(())
-    }
-
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        for c in &mut self.commands {
-            c.remap_entities(map);
-        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -463,7 +462,7 @@ impl CommandStack {
             Some(group) => group.push(command),
             None => self.record(command),
         }
-        self.remap(cx);
+
         Ok(())
     }
 
@@ -475,31 +474,6 @@ impl CommandStack {
                 Some(c) if c > 0 => Some(c.saturating_sub(1)),
                 _ => None,
             };
-        }
-    }
-
-    /// Maps the entities respawned by the last command through every step held.
-    fn remap(&mut self, cx: &mut CommandCx<'_>) {
-        let pairs = cx.take_remaps();
-        if !pairs.is_empty() {
-            self.remap_entities(&mut |e| {
-                pairs
-                    .iter()
-                    .find(|(old, _)| *old == e)
-                    .map_or(e, |(_, new)| *new)
-            });
-        }
-    }
-
-    /// Maps every entity held by the history (done, undone and the open group) through `map`:
-    /// the editor calls it with a [`RestoreReport`](pragma_runtime::scene::RestoreReport) after
-    /// play mode, and the stack itself with the pairs commands report ([`CommandCx::remapped`]).
-    pub fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        for c in self.done.iter_mut().chain(self.undone.iter_mut()) {
-            c.remap_entities(map);
-        }
-        if let Some(g) = &mut self.open {
-            g.remap_entities(map);
         }
     }
 
@@ -556,9 +530,7 @@ impl CommandStack {
             .take()
             .ok_or(EditorError::Group("no group is open"))?;
         self.revision = self.revision.wrapping_add(1);
-        let result = group.revert(cx);
-        self.remap(cx);
-        result
+        group.revert(cx)
     }
 
     /// Reverts the last step. An open group is closed first.
@@ -577,7 +549,7 @@ impl CommandStack {
         }
         self.revision = self.revision.wrapping_add(1);
         self.undone.push(command);
-        self.remap(cx);
+
         Ok(())
     }
 
@@ -597,7 +569,7 @@ impl CommandStack {
         }
         self.revision = self.revision.wrapping_add(1);
         self.done.push_back(command);
-        self.remap(cx);
+
         Ok(())
     }
 
@@ -618,7 +590,7 @@ mod tests {
     use pragma_math::Vec3;
     use pragma_runtime::prelude::{Name, Transform, TypeRegistry};
 
-    fn world() -> (World, Vec<Entity>) {
+    fn world() -> (World, Vec<SceneId>) {
         let mut w = World::new();
         TypeRegistry::update(&mut w, |r| {
             r.register_component::<Transform>()?;
@@ -633,17 +605,25 @@ mod tests {
                 ))
                 .unwrap()
             })
+            .collect::<Vec<_>>();
+        pragma_runtime::scene::assign_scene_ids(&mut w).unwrap();
+        let es = es
+            .into_iter()
+            .map(|e| *w.get::<SceneId>(e).unwrap())
             .collect();
         (w, es)
     }
 
-    fn snapshot(w: &World, es: &[Entity]) -> Vec<(Option<Name>, Option<Transform>)> {
+    fn snapshot(w: &World, es: &[SceneId]) -> Vec<(Option<Name>, Option<Transform>)> {
         es.iter()
-            .map(|e| (w.get::<Name>(*e).cloned(), w.get::<Transform>(*e).copied()))
+            .map(|id| {
+                let e = &crate::resolve(w, *id).unwrap();
+                (w.get::<Name>(*e).cloned(), w.get::<Transform>(*e).copied())
+            })
             .collect()
     }
 
-    fn set(e: Entity, c: &str, f: &str, v: Value) -> Box<dyn EditorCommand> {
+    fn set(e: SceneId, c: &str, f: &str, v: Value) -> Box<dyn EditorCommand> {
         Box::new(SetField::new(e, c, f, v))
     }
 
@@ -800,7 +780,12 @@ mod tests {
         s.undo(&mut cx).unwrap();
         s.undo(&mut cx).unwrap();
         // n1 was dropped by the limit: the oldest kept step restores "n1".
-        assert_eq!(cx.world.get::<Name>(es[0]).map(Name::as_str), Some("n1"));
+        assert_eq!(
+            cx.world
+                .get::<Name>(crate::resolve(cx.world, es[0]).unwrap())
+                .map(Name::as_str),
+            Some("n1")
+        );
     }
 
     #[test]
@@ -811,11 +796,11 @@ mod tests {
             let mut cx = CommandCx::new(&mut w);
             s.execute(set(es[0], NAME, "", text("a")), &mut cx).unwrap();
         }
-        w.despawn(es[0]).unwrap();
+        w.despawn(crate::resolve(&w, es[0]).unwrap()).unwrap();
         let mut cx = CommandCx::new(&mut w);
         assert!(matches!(
             s.undo(&mut cx),
-            Err(EditorError::MissingEntity(_))
+            Err(EditorError::MissingSceneId(_))
         ));
         assert_eq!(s.undo_len(), 1);
     }
