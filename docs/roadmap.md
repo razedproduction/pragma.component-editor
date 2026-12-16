@@ -89,3 +89,29 @@ runtime pin `077aec1` lacks the required API and cannot build this branch on its
   for large scenes? A reverse reference index would belong in runtime. Restoration assumes
   the reflected field order and list structure follow the command stack. Unregistered and
   read-only component references are outside the scene capture contract.
+
+### E4 import preparation, step 2 — host extension points
+
+- [x] File → Import… and Ctrl+I queue a path event. Cancel emits nothing.
+- [x] Create dispatches named templates. Empty entity creation remains available.
+- [x] One-step insertion selects descendants and roots, appends roots under an optional
+  parent and preserves ids through undo and redo.
+
+#### Review record (2026-12-16)
+
+- Review `2da622c..be39d52` on `codex/editor-scene-ids`. Decision #21.
+  Public additions include Import, Instantiate, EditorRequest variants and
+  PanelState::register_template. Dialog::Path now uses PathMode instead of a boolean.
+- Windows x64, external Cargo patch for runtime `1b720d1`. The committed runtime
+  `077aec1` lacks the scene identity API needed since step 0b. Update the pin and
+  lockfile after runtime merges, then repeat CI without overrides.
+- Format, strict all-target all-feature Clippy, rustdoc with warnings denied,
+  workspace tests and Rust 1.88 all-target tests plus doctests passed (67 tests,
+  45 doctests per toolchain). Sessions cover cancel, path forwarding, missing parent,
+  menu selection, nested entities, multiple roots, repeated insertion and undo/redo.
+- Audit and cargo-deny passed on pinned and patched graphs in temporary copies.
+  Zero unsafe sites. Existing cfg(loom) generator exception and dependency warnings remain.
+- Linux, hosted CI and engine asset conversion were not exercised. No golden changes.
+  Open integration question for step 3: how should the host handle completion if the
+  user switched documents while conversion was running?
+- Release editor_demo passed twice, including the final Marker template build on 2026-12-17. Each run completed 860 frames with zero warnings or errors.
