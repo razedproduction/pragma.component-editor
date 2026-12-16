@@ -141,16 +141,27 @@ pub struct TimelineInfo {
     pub replay: Option<(usize, usize, usize)>,
 }
 
+/// Purpose of the path strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathMode {
+    /// Replace the scene.
+    Open,
+    /// Write the current scene.
+    SaveAs,
+    /// Forward a path to the host.
+    Import,
+}
+
 /// What the dialog strip under the toolbar asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Dialog {
     /// No dialog.
     #[default]
     None,
-    /// A path to type: open a scene, or save as.
+    /// A path to type: open, import or save as.
     Path {
         /// What the path is for.
-        open: bool,
+        mode: PathMode,
         /// The text of the field.
         text: String,
     },
@@ -268,6 +279,8 @@ pub fn property_path(component: &str, path: &str) -> PropertyPath {
 /// The panels' own state: the dock layout, the hierarchy's expansion, the log's filter.
 #[derive(Debug, Clone)]
 pub struct PanelState {
+    templates:
+        std::collections::BTreeMap<String, pragma_editor_core::pragma_runtime::scene::SceneData>,
     /// The docks.
     pub layout: DockLayout,
     /// The hierarchy's expanded items.
@@ -289,10 +302,34 @@ pub struct PanelState {
 }
 
 impl PanelState {
+    /// Add or replace a named Create menu entry. Templates are cloned only on click.
+    pub fn register_template(
+        &mut self,
+        name: impl Into<String>,
+        scene: pragma_editor_core::pragma_runtime::scene::SceneData,
+    ) {
+        self.templates.insert(name.into(), scene);
+    }
+
+    /// Prompt for an asset path without changing the open document.
+    pub fn ask_import(&mut self) {
+        self.dialog = Dialog::Path {
+            mode: PathMode::Import,
+            text: String::new(),
+        };
+    }
+
     /// Opens the strip that asks for a scene file to open (`open`) or to save to.
     pub fn ask_path(&mut self, open: bool, current: Option<&std::path::Path>) {
         let text = current.map_or_else(|| "scene.scene".to_owned(), |p| p.display().to_string());
-        self.dialog = Dialog::Path { open, text };
+        self.dialog = Dialog::Path {
+            mode: if open {
+                PathMode::Open
+            } else {
+                PathMode::SaveAs
+            },
+            text,
+        };
     }
 
     /// Asks for a new scene, with the unsaved-changes warning when `dirty`.
@@ -316,6 +353,7 @@ impl PanelState {
 impl Default for PanelState {
     fn default() -> Self {
         Self {
+            templates: Default::default(),
             layout: default_layout(),
             tree: TreeState::new(),
             seen: BTreeSet::new(),
@@ -927,7 +965,7 @@ pub fn stats(im: &mut Im<'_>, cx: &PanelCx<'_>) {
     });
 }
 
-/// The menu bar: File (new, open, save, save as), Edit (undo, redo, entities), View (grid, focus),
+/// The menu bar: File, Create (host templates), Edit (undo, redo, entities), View (grid, focus),
 /// Play, Gizmo. Returns the titles' and
 /// items' nodes by text.
 pub fn menu_bar(
@@ -956,12 +994,34 @@ pub fn menu_bar(
             if entry(im, "Open…", Some("Ctrl+O"), edit, &mut nodes) {
                 state.ask_path(true, cx.file.path.as_deref());
             }
+            if entry(im, "Import…", Some("Ctrl+I"), edit, &mut nodes) {
+                state.ask_import();
+            }
             im.menu_separator();
             if entry(im, "Save", Some("Ctrl+S"), edit, &mut nodes) {
                 state.ask_save(cx.file.path.as_deref(), cx.requests);
             }
             if entry(im, "Save As…", Some("Ctrl+Shift+S"), edit, &mut nodes) {
                 state.ask_path(false, cx.file.path.as_deref());
+            }
+        });
+        im.menu("Create", |im| {
+            if entry(im, "Empty entity", None, edit, &mut nodes) {
+                cx.requests
+                    .push(EditorRequest::CreateEntity { parent: None });
+            }
+            im.menu_separator();
+            for (name, scene) in &state.templates {
+                let r = im
+                    .id(("template", name.as_str()))
+                    .menu_item_with(name, None, edit);
+                nodes.push((name.clone(), r.node));
+                if r.clicked {
+                    cx.requests.push(EditorRequest::Instantiate {
+                        scene: scene.clone(),
+                        parent: None,
+                    });
+                }
             }
         });
         let mut item = |im: &mut Im<'_>,
@@ -1085,7 +1145,7 @@ pub fn menu_bar(
         });
         if let Some(bar) = im.parent() {
             let mut n = im.ui().tree().first_child(bar);
-            for name in ["File", "Edit", "View", "Play", "Gizmo"] {
+            for name in ["File", "Create", "Edit", "View", "Play", "Gizmo"] {
                 let Some(c) = n else { break };
                 nodes.push((name.to_owned(), c));
                 n = im.ui().tree().next_sibling(c);
@@ -1155,7 +1215,7 @@ pub fn toolbar(im: &mut Im<'_>, cx: &mut PanelCx<'_>) -> Vec<(&'static str, Node
     nodes
 }
 
-/// The dialog strip under the toolbar: a path to type for open / save as, or the warning about
+/// The dialog strip under the toolbar: a path to type for open / import / save as, or the warning about
 /// unsaved changes. Returns its fields' and buttons' nodes by name.
 pub fn dialog_strip(
     im: &mut Im<'_>,
@@ -1168,30 +1228,37 @@ pub fn dialog_strip(
     let mut next: Option<Dialog> = None;
     match &mut dialog {
         Dialog::None => {}
-        Dialog::Path { open, text: path } => {
+        Dialog::Path { mode, text: path } => {
             let bar = im.node();
             im.style(bar, &s.toolbar);
             im.children(bar, |im| {
                 text(
                     im,
                     &s.tree_text,
-                    if *open {
-                        "Open scene:"
-                    } else {
-                        "Save scene as:"
+                    match mode {
+                        PathMode::Open => "Open scene:",
+                        PathMode::SaveAs => "Save scene as:",
+                        PathMode::Import => "Import asset:",
                     },
                 );
                 let field = im.id("path").text_field(path);
                 nodes.push(("path", field.node));
-                let ok = im.id("ok").button(if *open { "Open" } else { "Save" });
+                let ok = im.id("ok").button(match mode {
+                    PathMode::Open => "Open",
+                    PathMode::SaveAs => "Save",
+                    PathMode::Import => "Import",
+                });
                 nodes.push(("ok", ok.node));
                 let cancel = im.id("cancel").button("Cancel");
                 nodes.push(("cancel", cancel.node));
                 let target = PathBuf::from(path.trim());
                 if ok.clicked && !path.trim().is_empty() {
-                    if *open && cx.file.dirty {
+                    if *mode == PathMode::Import {
+                        cx.requests.push(EditorRequest::Import(target));
+                        next = Some(Dialog::None);
+                    } else if *mode == PathMode::Open && cx.file.dirty {
                         next = Some(Dialog::Discard(Pending::Open(target)));
-                    } else if *open {
+                    } else if *mode == PathMode::Open {
                         cx.requests.push(EditorRequest::OpenScene {
                             path: target,
                             discard: false,

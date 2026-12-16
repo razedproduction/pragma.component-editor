@@ -459,6 +459,73 @@ impl EditorCommand for DeleteEntities {
     }
 }
 
+/// Inserts a scene with fresh ids. Redo preserves those ids.
+#[derive(Debug, Clone)]
+pub struct Instantiate {
+    tree: Subtree,
+}
+
+impl Instantiate {
+    /// Append the roots under `parent` or to the world.
+    ///
+    /// # Errors
+    /// Rejects empty or invalid scenes before touching the world.
+    pub fn new(scene: SceneData, parent: Option<SceneId>) -> Result<Self, EditorError> {
+        scene.validate().map_err(ecs)?;
+        if scene.entities.is_empty() {
+            return Err(EditorError::NothingTo("instantiate"));
+        }
+        let children: BTreeSet<_> = scene
+            .entities
+            .iter()
+            .flat_map(|e| e.children.iter().copied())
+            .collect();
+        let roots = scene
+            .entities
+            .iter()
+            .filter(|e| !children.contains(&e.id))
+            .map(|e| (e.id, parent, usize::MAX))
+            .collect();
+        Ok(Self {
+            tree: Subtree {
+                scene,
+                roots,
+                fresh: true,
+                links: Vec::new(),
+            },
+        })
+    }
+
+    /// All inserted ids after application, including descendants.
+    #[must_use]
+    pub fn inserted(&self) -> Vec<SceneId> {
+        if self.tree.fresh {
+            return Vec::new();
+        }
+        self.tree
+            .scene
+            .entities
+            .iter()
+            .map(|e| SceneId(e.id))
+            .collect()
+    }
+}
+
+impl EditorCommand for Instantiate {
+    fn label(&self) -> String {
+        "Instantiate".to_owned()
+    }
+    fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        self.tree.spawn(cx)
+    }
+    fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        self.tree.despawn(cx)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Duplicates entities with their descendants; each copy goes right after its original and its
 /// name gets " (copy)". Undo removes the copies.
 #[derive(Debug, Clone)]

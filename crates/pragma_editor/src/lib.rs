@@ -64,10 +64,10 @@ pub use pragma_editor_panels as panels;
 pub mod prelude {
     pub use pragma_editor_core::{
         CameraView, CommandCx, CommandStack, EditorCamera, EditorCommand, EditorError,
-        EditorRequest, Gizmo, GizmoAxis, GizmoDelta, GizmoMode, GizmoSpace, LogBuffer, LogFilter,
-        LogLevel, NAME, Overlay, OverlayColor, OverlayLine, PickPoll, PickTicket, PlayControl,
-        PlayState, SceneId, SelectMode, Selection, SetField, Snap, TRANSFORM, ViewportError,
-        ViewportHost, ViewportId, ViewportSize, ViewportTexture,
+        EditorRequest, Gizmo, GizmoAxis, GizmoDelta, GizmoMode, GizmoSpace, Import, Instantiate,
+        LogBuffer, LogFilter, LogLevel, NAME, Overlay, OverlayColor, OverlayLine, PickPoll,
+        PickTicket, PlayControl, PlayState, SceneId, SelectMode, Selection, SetField, Snap,
+        TRANSFORM, ViewportError, ViewportHost, ViewportId, ViewportSize, ViewportTexture,
     };
     pub use pragma_editor_panels::{DockNodes, PanelState};
 }
@@ -84,10 +84,10 @@ use pragma_editor_core::pragma_runtime::scene::RestoreReport;
 use pragma_editor_core::{
     AddComponent, CommandCx, CommandStack, CreateEntity, DeleteEntities, DuplicateEntities,
     EditorCamera, EditorError, EditorRequest, FlyInput, FrameStats, Gizmo, GizmoDelta, GizmoFrame,
-    GizmoMode, LogBuffer, NAME, Overlay, PickPoll, PickTicket, PlayControl, PlaySession, PlayState,
-    RemoveComponent, Reparent, Replay, SceneDocument, SelectMode, Selection, SetField,
-    StatsHistory, TRANSFORM, ViewportError, ViewportHost, ViewportId, ViewportSize,
-    ViewportTexture, describe, open_scene, quat_value, save_scene, vec3_value,
+    GizmoMode, Import, Instantiate, LogBuffer, NAME, Overlay, PickPoll, PickTicket, PlayControl,
+    PlaySession, PlayState, RemoveComponent, Reparent, Replay, SceneDocument, SelectMode,
+    Selection, SetField, StatsHistory, TRANSFORM, ViewportError, ViewportHost, ViewportId,
+    ViewportSize, ViewportTexture, describe, open_scene, quat_value, save_scene, vec3_value,
 };
 use pragma_editor_core::{SceneId, resolve};
 use pragma_editor_panels::{
@@ -422,6 +422,13 @@ impl Editor {
                 self.check_editing("redo")?;
                 let label = self.history.redo_label();
                 self.history.redo(&mut cx)?;
+                if let Some(cmd) = self
+                    .history
+                    .last_step()
+                    .and_then(|c| c.as_any().downcast_ref::<Instantiate>())
+                {
+                    self.selection.set(&cmd.inserted());
+                }
                 tracing::info!(target: LOG_TARGET, "redo: {}", label.unwrap_or_default());
             }
             EditorRequest::Play => {
@@ -497,6 +504,22 @@ impl Editor {
             EditorRequest::SaveSceneAs(path) => {
                 self.check_editing("save")?;
                 self.save_to(cx.world, path)?;
+            }
+            EditorRequest::Import(path) => {
+                self.check_editing("import")?;
+                cx.world.send_event(Import(path))?;
+            }
+            EditorRequest::Instantiate { scene, parent } => {
+                self.check_editing("instantiate")?;
+                self.history
+                    .execute(Box::new(Instantiate::new(scene, parent)?), &mut cx)?;
+                if let Some(cmd) = self
+                    .history
+                    .last_step()
+                    .and_then(|c| c.as_any().downcast_ref::<Instantiate>())
+                {
+                    self.selection.set(&cmd.inserted());
+                }
             }
             EditorRequest::CreateEntity { parent } => {
                 self.check_editing("create")?;
@@ -1005,6 +1028,7 @@ impl Editor {
                     self.panels.ask_new(dirty, &mut requests);
                     self.requests = requests;
                 }
+                ('i', true, false) => self.panels.ask_import(),
                 ('o', true, _) => {
                     let path = self.document.path().map(Path::to_path_buf);
                     self.panels.ask_path(true, path.as_deref());

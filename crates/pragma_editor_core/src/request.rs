@@ -9,6 +9,10 @@ use pragma_runtime::reflect::Value;
 
 use crate::{GizmoMode, GizmoSpace, SelectMode, Snap};
 
+/// World event emitted at sync. The host owns file access and conversion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import(pub PathBuf);
+
 /// A request to the editor.
 ///
 /// ```
@@ -81,6 +85,15 @@ pub enum EditorRequest {
     SaveScene,
     /// Save to a file, which becomes the open one.
     SaveSceneAs(PathBuf),
+    /// Forward an asset path to the host.
+    Import(PathBuf),
+    /// Insert a host-generated scene as one history step.
+    Instantiate {
+        /// Scene with local ids.
+        scene: pragma_runtime::scene::SceneData,
+        /// Attachment point for every root.
+        parent: Option<SceneId>,
+    },
     /// Create an empty entity, optionally under a parent; it becomes the selection.
     CreateEntity {
         /// The parent, or a root.
@@ -155,6 +168,8 @@ impl EditorRequest {
             Self::OpenScene { .. } => "open scene",
             Self::SaveScene => "save scene",
             Self::SaveSceneAs(_) => "save scene as",
+            Self::Import(_) => "import",
+            Self::Instantiate { .. } => "instantiate",
             Self::CreateEntity { .. } => "create entity",
             Self::DeleteSelection => "delete",
             Self::DuplicateSelection => "duplicate",

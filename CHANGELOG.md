@@ -4,6 +4,13 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added
+
+- File → Import… (Ctrl+I) emits a host event. Create accepts named scene templates.
+  Instantiate inserts a hierarchy with fresh ids in one undo step.
+- Breaking dialog migration: replace `Dialog::Path { open, text }` with
+  `Dialog::Path { mode, text }` using `PathMode::Open`, `SaveAs` or `Import`.
+
 ### Changed
 
 - Breaking change for E4. Selection, requests, commands, tree rows, picks and overlay selection

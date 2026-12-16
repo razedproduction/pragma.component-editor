@@ -642,7 +642,7 @@ fn unsaved_changes_warning_and_the_path_dialog_drive_the_file_menu() {
     // Save As through the strip: type nothing, the proposed name is saved.
     s.key('s', Modifiers::CTRL | Modifiers::SHIFT);
     s.editor.panels.dialog = Dialog::Path {
-        open: false,
+        mode: pragma_editor::panels::PathMode::SaveAs,
         text: path.display().to_string(),
     };
     s.step(&[]);
@@ -657,7 +657,7 @@ fn unsaved_changes_warning_and_the_path_dialog_drive_the_file_menu() {
     // Opening another scene while dirty goes through the warning: discard throws the edit away.
     s.move_crate(9.0);
     s.editor.panels.dialog = Dialog::Path {
-        open: true,
+        mode: pragma_editor::panels::PathMode::Open,
         text: path.display().to_string(),
     };
     s.step(&[]);
@@ -1168,5 +1168,85 @@ fn undo_repairs_only_crossing_slots_in_nested_values() {
             targets: vec![None, Some(owner), Some(live), Some(live)],
             revision: 2
         })
+    );
+}
+
+#[test]
+fn import_forwards_one_path_without_editing() {
+    use pragma_editor::core::pragma_ecs::Events;
+    use pragma_editor::panels::PathMode;
+    let mut s = Session::e4();
+    s.step(&[]);
+    s.click_node(s.editor.nodes().menu("File").unwrap());
+    s.step(&[]);
+    s.click_node(s.editor.nodes().menu("Import…").unwrap());
+    s.step(&[]);
+    s.click_node(s.editor.nodes().dialog("cancel").unwrap());
+    assert!(s.world.resource::<Events<Import>>().is_none());
+    s.key('i', Modifiers::CTRL);
+    let Dialog::Path {
+        mode: PathMode::Import,
+        text,
+    } = &mut s.editor.panels.dialog
+    else {
+        panic!("missing import prompt")
+    };
+    *text = "  missing model.glb  ".into();
+    s.step(&[]);
+    s.click_node(s.editor.nodes().dialog("ok").unwrap());
+    assert_eq!(s.editor.panels.dialog, Dialog::None);
+    assert!(!s.editor.is_dirty());
+    let events = s.world.resource::<Events<Import>>().unwrap();
+    assert_eq!(
+        events.iter().collect::<Vec<_>>(),
+        vec![&Import("missing model.glb".into())]
+    );
+}
+
+#[test]
+fn template_insertion_round_trips_as_one_step() {
+    use pragma_editor::core::pragma_runtime::scene::{SceneData, SceneEntity};
+    let mut s = Session::e4();
+    let mut scene = SceneData::new();
+    let mut root = SceneEntity::new(1);
+    root.children.push(2);
+    scene
+        .entities
+        .extend([root, SceneEntity::new(2), SceneEntity::new(3)]);
+    let mut history = CommandStack::default();
+    let mut cx = CommandCx::new(&mut s.world);
+    let invalid = Instantiate::new(scene.clone(), Some(SceneId(u64::MAX))).unwrap();
+    assert!(history.execute(Box::new(invalid), &mut cx).is_err());
+    assert!(history.last_step().is_none());
+    s.editor.panels.register_template("Assembly", scene.clone());
+    s.step(&[]);
+    s.click_node(s.editor.nodes().menu("Create").unwrap());
+    s.step(&[]);
+    s.click_node(s.editor.nodes().menu("Assembly").unwrap());
+    let ids = s.editor.selection.entities().to_vec();
+    assert_eq!(ids.len(), 3);
+    s.request(EditorRequest::Undo);
+    assert!(ids.iter().all(|id| resolve(&s.world, *id).is_err()));
+    s.request(EditorRequest::Redo);
+    assert_eq!(s.editor.selection.entities(), ids);
+    assert!(ids.iter().all(|id| resolve(&s.world, *id).is_ok()));
+    s.request(EditorRequest::Instantiate {
+        scene,
+        parent: Some(ids[0]),
+    });
+    let more = s.editor.selection.entities();
+    assert_eq!(more.len(), 3);
+    assert!(more.iter().all(|id| !ids.contains(id)));
+    let parent = resolve(&s.world, ids[0]).unwrap();
+    assert_eq!(
+        more.iter()
+            .filter(|id| s
+                .world
+                .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(
+                    resolve(&s.world, **id).unwrap()
+                )
+                .is_some_and(|p| p.get() == parent))
+            .count(),
+        2
     );
 }

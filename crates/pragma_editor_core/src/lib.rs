@@ -55,8 +55,8 @@ mod viewport;
 pub use camera::{EditorCamera, FlyInput};
 pub use command::{CommandCx, CommandGroup, CommandStack, EditorCommand, SetField};
 pub use entity_ops::{
-    AddComponent, CreateEntity, DeleteEntities, DuplicateEntities, RemoveComponent, Reparent,
-    addable_components, default_value, removable_components,
+    AddComponent, CreateEntity, DeleteEntities, DuplicateEntities, Instantiate, RemoveComponent,
+    Reparent, addable_components, default_value, removable_components,
 };
 pub use error::EditorError;
 pub use gizmo::{Gizmo, GizmoAxis, GizmoDelta, GizmoFrame, GizmoMode, GizmoSpace, Snap};
@@ -66,7 +66,7 @@ pub use reflect::{
     NAME, TRANSFORM, describe, euler_degrees, from_euler_degrees, quat_value, read_field,
     value_quat, value_vec3, vec3_value, write_field,
 };
-pub use request::EditorRequest;
+pub use request::{EditorRequest, Import};
 pub use scene_file::{SceneDocument, new_scene, open_scene, save_scene};
 pub use selection::{SelectMode, Selection, SelectionChange};
 pub use session::{PlaySession, Replay};

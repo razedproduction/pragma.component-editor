@@ -526,6 +526,13 @@ fn transform_of(app: &App, e: pragma_editor::core::SceneId) -> Option<Transform>
 fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out.join("frames"))?;
     let mut editor = Editor::new();
+    use pragma_editor::core::pragma_runtime::scene::{SceneData, SceneEntity};
+    let mut template = SceneData::new();
+    template.entities.push(SceneEntity::new(0).with_component(
+        "pragma.Name",
+        pragma_editor::core::pragma_runtime::reflect::Value::from("Marker"),
+    ));
+    editor.panels.register_template("Marker", template);
     editor.bounds = scene::shape_bounds;
     editor.camera = EditorCamera::new(Vec3::new(0.0, 0.8, 0.0), 32.0, -24.0, 11.0);
     let log = editor.log.clone();
@@ -610,7 +617,7 @@ fn run(out: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             }),
             736 => {
                 ed.panels.dialog = pragma_editor::panels::Dialog::Path {
-                    open: false,
+                    mode: pragma_editor::panels::PathMode::SaveAs,
                     text: scene_path.display().to_string(),
                 };
             }

@@ -61,3 +61,28 @@ pragma_ecs, pragma_core
 ## License
 
 [MIT](LICENSE) © 2026 razed
+
+## Import and creation
+
+**File → Import…** (Ctrl+I) accepts a path. Read the `Import(PathBuf)` event from
+the editor world after sync, before event rotation. The host resolves the path, loads the
+asset and queues the resulting scene in edit mode. Cancel or failed conversion requires
+no rollback. The editor does no asset I/O.
+
+```rust
+use pragma_editor::prelude::*;
+use pragma_editor::core::pragma_runtime::scene::SceneData;
+
+fn install_template(editor: &mut pragma_editor::Editor, scene: SceneData) {
+    editor.panels.register_template("Cube", scene);
+}
+
+fn finish_import(editor: &mut pragma_editor::Editor, scene: SceneData) {
+    editor.request(EditorRequest::Instantiate { scene, parent: None });
+}
+```
+
+**Create** lists host templates by name. Registering the same name replaces its data.
+The demo registers a Marker. Both menu creation and import completion insert a nonempty
+scene in one step. All inserted entities become selected. Undo removes the hierarchy
+and redo restores its scene ids. Pass a parent SceneId to append roots under that entity.
