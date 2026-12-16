@@ -12,7 +12,7 @@ env:
 
 # The checks every pragma repository runs on every PR, plus the headless editor session
 # `editor_demo` (its own checks: undo restores the world exactly, redo, picking, play) on both
-# platforms, and its screenshots and video as the `editor-e3-media` artifact (stage E3).
+# platforms, and its screenshots and video as the `editor-e4-media` artifact (stage E3).
 #
 # pragma_runtime, pragma_math and pragma_ui are public git dependencies pinned by `rev`: no token
 # (DECISIONS.md #7).
@@ -38,7 +38,7 @@ jobs:
       - run: cargo run --release -p pragma_editor --example editor_demo -- target/editor_demo
 
   media:
-    name: editor-e3-media
+    name: editor-e4-media
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -49,22 +49,22 @@ jobs:
       # The editor shell headless: panels by the UI's software rasterizer, the viewport by a
       # software implementation of the viewport contract; screenshots of each step and every
       # frame of the session, then the frames as a video.
-      - run: cargo run --release -p pragma_editor --example editor_demo -- target/editor-e3-media
+      - run: cargo run --release -p pragma_editor --example editor_demo -- target/editor-e4-media
       - name: video
         run: |
-          cd target/editor-e3-media
-          ffmpeg -loglevel error -y -framerate 30 -i frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p -movflags +faststart -vf "pad=ceil(iw/2)*2:ceil(ih/2)*2" editor_e3.mp4
-          ffmpeg -loglevel error -y -framerate 30 -i frames/frame_%04d.png -vf "fps=15,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse" editor_e3.gif
+          cd target/editor-e4-media
+          ffmpeg -loglevel error -y -framerate 30 -i frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p -movflags +faststart -vf "pad=ceil(iw/2)*2:ceil(ih/2)*2" editor_e4.mp4
+          ffmpeg -loglevel error -y -framerate 30 -i frames/frame_%04d.png -vf "fps=15,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse" editor_e4.gif
           ls -la
       - uses: actions/upload-artifact@v4
         with:
-          name: editor-e3-media
+          name: editor-e4-media
           path: |
-            target/editor-e3-media/*.png
-            target/editor-e3-media/*.mp4
-            target/editor-e3-media/*.gif
-            target/editor-e3-media/log.txt
-            target/editor-e3-media/frames/
+            target/editor-e4-media/*.png
+            target/editor-e4-media/*.mp4
+            target/editor-e4-media/*.gif
+            target/editor-e4-media/log.txt
+            target/editor-e4-media/frames/
           if-no-files-found: error
 
   msrv:

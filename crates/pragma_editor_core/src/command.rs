@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use pragma_ecs::{Entity, World};
 
 use pragma_runtime::reflect::Value;
+use pragma_runtime::scene::map_entities;
 
 use crate::{EditorError, describe, write_field};
 
@@ -20,12 +21,31 @@ use crate::{EditorError, describe, write_field};
 pub struct CommandCx<'a> {
     /// The edited world.
     pub world: &'a mut World,
+    remaps: Vec<(Entity, Entity)>,
 }
 
 impl<'a> CommandCx<'a> {
     /// A context.
     pub fn new(world: &'a mut World) -> Self {
-        Self { world }
+        Self {
+            world,
+            remaps: Vec::new(),
+        }
+    }
+
+    /// Reports that the entity `old` is now `new`: a command that respawned entities (undoing a
+    /// delete, redoing a create) calls it for each, because the ECS cannot spawn an entity under
+    /// a given id. The history, the selection and every other holder of ids map through these
+    /// pairs ([`CommandStack::remap_entities`]).
+    pub fn remapped(&mut self, old: Entity, new: Entity) {
+        if old != new {
+            self.remaps.push((old, new));
+        }
+    }
+
+    /// The `(old, new)` pairs reported since the last call.
+    pub fn take_remaps(&mut self) -> Vec<(Entity, Entity)> {
+        std::mem::take(&mut self.remaps)
     }
 }
 
@@ -88,6 +108,12 @@ pub trait EditorCommand: Send + Sync + 'static {
     fn merge(&mut self, next: &dyn EditorCommand) -> bool {
         let _ = next;
         false
+    }
+
+    /// Maps every entity the command holds through `map` (entities respawned under new ids, see
+    /// [`CommandCx::remapped`]). The default holds none.
+    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
+        let _ = map;
     }
 
     /// The command as `Any`, for [`merge`](Self::merge).
@@ -237,6 +263,14 @@ impl EditorCommand for SetField {
         }
     }
 
+    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
+        self.entity = map(self.entity);
+        if let Some(old) = &mut self.old {
+            map_entities(old, map);
+        }
+        map_entities(&mut self.new, map);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -313,6 +347,12 @@ impl EditorCommand for CommandGroup {
         Ok(())
     }
 
+    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
+        for c in &mut self.commands {
+            c.remap_entities(map);
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -328,6 +368,8 @@ pub struct CommandStack {
     open: Option<CommandGroup>,
     limit: usize,
     revision: u64,
+    /// `done.len()` at the last [`mark_clean`](CommandStack::mark_clean), if still reachable.
+    clean: Option<usize>,
 }
 
 impl Default for CommandStack {
@@ -349,6 +391,7 @@ impl CommandStack {
             open: None,
             limit: limit.max(1),
             revision: 0,
+            clean: Some(0),
         }
     }
 
@@ -382,6 +425,12 @@ impl CommandStack {
         self.undone.last().map(|c| c.label())
     }
 
+    /// The step [`undo`](Self::undo) would revert (to read what a command made: a created entity).
+    #[must_use]
+    pub fn last_step(&self) -> Option<&dyn EditorCommand> {
+        self.done.back().map(AsRef::as_ref)
+    }
+
     /// The labels of the undoable steps, oldest first.
     pub fn history(&self) -> impl Iterator<Item = String> + '_ {
         self.done.iter().map(|c| c.label())
@@ -405,11 +454,16 @@ impl CommandStack {
     ) -> Result<(), EditorError> {
         command.apply(cx)?;
         self.revision = self.revision.wrapping_add(1);
+        // The redo branch is gone: a clean point that lay on it is unreachable.
+        if self.clean.is_some_and(|c| c > self.done.len()) {
+            self.clean = None;
+        }
         self.undone.clear();
         match &mut self.open {
             Some(group) => group.push(command),
             None => self.record(command),
         }
+        self.remap(cx);
         Ok(())
     }
 
@@ -417,7 +471,48 @@ impl CommandStack {
         self.done.push_back(command);
         while self.done.len() > self.limit {
             self.done.pop_front();
+            self.clean = match self.clean {
+                Some(c) if c > 0 => Some(c.saturating_sub(1)),
+                _ => None,
+            };
         }
+    }
+
+    /// Maps the entities respawned by the last command through every step held.
+    fn remap(&mut self, cx: &mut CommandCx<'_>) {
+        let pairs = cx.take_remaps();
+        if !pairs.is_empty() {
+            self.remap_entities(&mut |e| {
+                pairs
+                    .iter()
+                    .find(|(old, _)| *old == e)
+                    .map_or(e, |(_, new)| *new)
+            });
+        }
+    }
+
+    /// Maps every entity held by the history (done, undone and the open group) through `map`:
+    /// the editor calls it with a [`RestoreReport`](pragma_runtime::scene::RestoreReport) after
+    /// play mode, and the stack itself with the pairs commands report ([`CommandCx::remapped`]).
+    pub fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
+        for c in self.done.iter_mut().chain(self.undone.iter_mut()) {
+            c.remap_entities(map);
+        }
+        if let Some(g) = &mut self.open {
+            g.remap_entities(map);
+        }
+    }
+
+    /// Marks the current point of the history as the saved one (a scene was saved or loaded).
+    pub fn mark_clean(&mut self) {
+        self.clean = Some(self.done.len());
+    }
+
+    /// Whether the history is at the point marked clean (and no group is open): `false` once an
+    /// edit was made after it, `true` again after undoing back to it.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.open.is_none() && self.clean == Some(self.done.len())
     }
 
     /// Opens a group: the commands executed until [`end_group`](Self::end_group) become one step.
@@ -461,7 +556,9 @@ impl CommandStack {
             .take()
             .ok_or(EditorError::Group("no group is open"))?;
         self.revision = self.revision.wrapping_add(1);
-        group.revert(cx)
+        let result = group.revert(cx);
+        self.remap(cx);
+        result
     }
 
     /// Reverts the last step. An open group is closed first.
@@ -480,6 +577,7 @@ impl CommandStack {
         }
         self.revision = self.revision.wrapping_add(1);
         self.undone.push(command);
+        self.remap(cx);
         Ok(())
     }
 
@@ -499,6 +597,7 @@ impl CommandStack {
         }
         self.revision = self.revision.wrapping_add(1);
         self.done.push_back(command);
+        self.remap(cx);
         Ok(())
     }
 
@@ -507,6 +606,8 @@ impl CommandStack {
         self.done.clear();
         self.undone.clear();
         self.open = None;
+        self.clean = Some(0);
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 

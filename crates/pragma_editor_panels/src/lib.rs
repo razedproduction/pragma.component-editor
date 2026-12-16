@@ -7,11 +7,12 @@
 //!
 //! | Panel | Widget | Requests |
 //! |---|---|---|
-//! | hierarchy | `tree_view` over the `Parent` / `Children` tree | select (replace, add, toggle), focus |
-//! | inspector | `property_grid` over the type registry ([`inspect_entity`]) | set field, begin / end edit |
+//! | hierarchy | `tree_view` over the `Parent` / `Children` tree, a context menu | select (replace, add, toggle), focus, create, duplicate, delete |
+//! | inspector | `property_grid` over the type registry ([`inspect_entity`]), a name field, add / remove component menus | set field, begin / end edit, rename, add / remove component |
 //! | log | `virtual_list` of the log buffer, following the end | — |
 //! | stats | frame and phase times, a frame-time graph | — |
-//! | menu bar, toolbar | `menu_bar`, buttons | undo, redo, play, pause, step, stop, gizmo mode, focus |
+//! | menu bar, toolbar | `menu_bar`, buttons | scenes (new, open, save), undo, redo, entities (create, duplicate, delete), play, pause, step, stop, gizmo mode, focus |
+//! | timeline | slider and buttons over the last play session's recording | seek, step, pause, rewind, close |
 //! | scene | `viewport` node on the engine's texture | — (its events go to the editor's tools) |
 #![forbid(unsafe_code)]
 
@@ -19,6 +20,7 @@ mod inspect;
 mod styles;
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 pub use inspect::{FieldWrite, InspectorModel, inspect_entity, pretty, split_path};
 
@@ -27,7 +29,7 @@ use pragma_editor_core::pragma_runtime::prelude::{Children, Name, Parent, Transf
 use pragma_editor_core::pragma_runtime::reflect::TypeRegistry;
 use pragma_editor_core::{
     CommandStack, EditorRequest, Gizmo, GizmoMode, LogBuffer, LogFilter, LogLevel, PlayState,
-    SelectMode, Selection, StatsHistory,
+    SelectMode, Selection, StatsHistory, addable_components, removable_components,
 };
 use pragma_ui::core::geometry::Rect;
 use pragma_ui::core::id::NodeId;
@@ -54,6 +56,8 @@ pub mod tabs {
     pub const LOG: TabId = TabId(4);
     /// The stats.
     pub const STATS: TabId = TabId(5);
+    /// The replay timeline.
+    pub const TIMELINE: TabId = TabId(6);
 }
 
 /// A tab's title.
@@ -65,6 +69,7 @@ pub fn tab_title(tab: TabId) -> String {
         tabs::INSPECTOR => "Inspector",
         tabs::LOG => "Log",
         tabs::STATS => "Stats",
+        tabs::TIMELINE => "Timeline",
         _ => "?",
     }
     .to_owned()
@@ -80,12 +85,12 @@ pub fn default_layout() -> DockLayout {
         DockNode::tabs(&[tabs::HIERARCHY]),
         DockNode::split(
             Axis::Horizontal,
-            0.70,
+            0.62,
             DockNode::split(
                 Axis::Vertical,
                 0.72,
                 DockNode::tabs(&[tabs::SCENE]),
-                DockNode::tabs(&[tabs::LOG]),
+                DockNode::tabs(&[tabs::LOG, tabs::TIMELINE]),
             ),
             DockNode::split(
                 Axis::Vertical,
@@ -95,6 +100,70 @@ pub fn default_layout() -> DockLayout {
             ),
         ),
     ))
+}
+
+/// The open scene, for the title and the unsaved-changes warning.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileInfo {
+    /// The file name, or `Untitled`.
+    pub title: String,
+    /// The file, if the scene has one.
+    pub path: Option<PathBuf>,
+    /// Edits since the last save or load.
+    pub dirty: bool,
+}
+
+/// Where a dragged hierarchy row would land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropTarget {
+    /// As a child of this entity.
+    Entity(Entity),
+    /// At the top level.
+    Root,
+}
+
+/// A drag in the hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragHint {
+    /// The dragged entity.
+    pub entity: Entity,
+    /// The drop target under the pointer, if it is a valid one.
+    pub target: Option<DropTarget>,
+}
+
+/// The recorded session as the timeline shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TimelineInfo {
+    /// Frames recorded by the running session.
+    pub recording: Option<u64>,
+    /// The replay of the last session: `(frames, cursor, target)`.
+    pub replay: Option<(usize, usize, usize)>,
+}
+
+/// What the dialog strip under the toolbar asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Dialog {
+    /// No dialog.
+    #[default]
+    None,
+    /// A path to type: open a scene, or save as.
+    Path {
+        /// What the path is for.
+        open: bool,
+        /// The text of the field.
+        text: String,
+    },
+    /// Unsaved changes stand in the way of another action.
+    Discard(Pending),
+}
+
+/// The action a [`Dialog::Discard`] holds back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    /// A new scene.
+    New,
+    /// Opening a file.
+    Open(PathBuf),
 }
 
 /// What a panel reads and where it queues its requests.
@@ -120,8 +189,28 @@ pub struct PanelCx<'a> {
     pub select_mode: SelectMode,
     /// The engine's viewport texture and its size in pixels.
     pub viewport: (ExternalTexture, (u32, u32)),
+    /// The open scene.
+    pub file: &'a FileInfo,
+    /// The recording and the replay.
+    pub timeline: TimelineInfo,
+    /// A hierarchy drag in progress.
+    pub drag: Option<DragHint>,
+    /// The last refused request, for the status line.
+    pub notice: Option<&'a str>,
     /// The queue the panels push to.
     pub requests: &'a mut Vec<EditorRequest>,
+}
+
+impl PanelCx<'_> {
+    /// Whether the world may be edited: not playing, and not part way through a replay.
+    #[must_use]
+    pub fn can_edit(&self) -> bool {
+        self.play == PlayState::Editing
+            && self
+                .timeline
+                .replay
+                .is_none_or(|(_, cursor, _)| cursor == 0)
+    }
 }
 
 /// The inspector's state across frames: whether a grid drag holds an edit group open, and the
@@ -131,6 +220,8 @@ pub struct InspectorState {
     open: bool,
     entity: Option<Entity>,
     errors: Vec<(PropertyPath, String)>,
+    name: String,
+    renaming: bool,
 }
 
 impl InspectorState {
@@ -190,6 +281,35 @@ pub struct PanelState {
     follow_log: bool,
     /// The grid is drawn in the scene view (View menu).
     pub show_grid: bool,
+    /// The dialog strip under the toolbar.
+    pub dialog: Dialog,
+    /// The last refused request (shown in the status line until the next one succeeds).
+    pub notice: Option<String>,
+}
+
+impl PanelState {
+    /// Opens the strip that asks for a scene file to open (`open`) or to save to.
+    pub fn ask_path(&mut self, open: bool, current: Option<&std::path::Path>) {
+        let text = current.map_or_else(|| "scene.scene".to_owned(), |p| p.display().to_string());
+        self.dialog = Dialog::Path { open, text };
+    }
+
+    /// Asks for a new scene, with the unsaved-changes warning when `dirty`.
+    pub fn ask_new(&mut self, dirty: bool, requests: &mut Vec<EditorRequest>) {
+        if dirty {
+            self.dialog = Dialog::Discard(Pending::New);
+        } else {
+            requests.push(EditorRequest::NewScene { discard: false });
+        }
+    }
+
+    /// Asks to save: straight to the file, or the path strip for a scene without one.
+    pub fn ask_save(&mut self, path: Option<&std::path::Path>, requests: &mut Vec<EditorRequest>) {
+        match path {
+            Some(_) => requests.push(EditorRequest::SaveScene),
+            None => self.ask_path(false, None),
+        }
+    }
 }
 
 impl Default for PanelState {
@@ -203,6 +323,8 @@ impl Default for PanelState {
             log_seen: 0,
             follow_log: true,
             show_grid: true,
+            dialog: Dialog::None,
+            notice: None,
         }
     }
 }
@@ -274,6 +396,16 @@ fn children_of(world: &World, e: Entity) -> Vec<Entity> {
 /// The hierarchy as rows, depth first, every parent expanded.
 #[must_use]
 pub fn hierarchy_rows(world: &World) -> Vec<HierarchyRow> {
+    rows_where(world, &|_| true)
+}
+
+/// The rows the hierarchy tree shows: depth first, the children of expanded items only.
+#[must_use]
+pub fn visible_rows(world: &World, tree: &TreeState) -> Vec<HierarchyRow> {
+    rows_where(world, &|e| tree.is_expanded(TreeItem(e.to_bits())))
+}
+
+fn rows_where(world: &World, expanded: &dyn Fn(Entity) -> bool) -> Vec<HierarchyRow> {
     let mut rows = Vec::new();
     let mut stack: Vec<(Entity, usize)> = hierarchy_roots(world)
         .into_iter()
@@ -292,8 +424,10 @@ pub fn hierarchy_rows(world: &World) -> Vec<HierarchyRow> {
             label: entity_label(world, e),
             children: kids.len(),
         });
-        for k in kids.into_iter().rev() {
-            stack.push((k, depth.saturating_add(1)));
+        if expanded(e) {
+            for k in kids.into_iter().rev() {
+                stack.push((k, depth.saturating_add(1)));
+            }
         }
     }
     rows
@@ -357,6 +491,13 @@ pub struct DockNodes {
     pub buttons: Vec<(&'static str, NodeId)>,
     /// The menu titles and items by text.
     pub menus: Vec<(String, NodeId)>,
+    /// The dialog strip's fields and buttons by name (`path`, `ok`, `cancel`, `save`, `discard`).
+    pub dialog: Vec<(&'static str, NodeId)>,
+    /// The timeline's slider and buttons by name (`scrub`, `rewind`, `step`, `play`, `close`).
+    pub timeline: Vec<(&'static str, NodeId)>,
+    /// The inspector header's name field and buttons (`name`, `add_component`,
+    /// `remove_component`).
+    pub header: Vec<(&'static str, NodeId)>,
     /// The dock tabs' nodes.
     pub tabs: Vec<(TabId, NodeId)>,
     /// The docks' content rectangles by shown tab.
@@ -377,6 +518,33 @@ impl DockNodes {
     #[must_use]
     pub fn button(&self, name: &str) -> Option<NodeId> {
         self.buttons
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, id)| *id)
+    }
+
+    /// A dialog strip node (`ok`).
+    #[must_use]
+    pub fn dialog(&self, name: &str) -> Option<NodeId> {
+        self.dialog
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, id)| *id)
+    }
+
+    /// A timeline node (`step`).
+    #[must_use]
+    pub fn timeline(&self, name: &str) -> Option<NodeId> {
+        self.timeline
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, id)| *id)
+    }
+
+    /// An inspector header node (`add_component`).
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<NodeId> {
+        self.header
             .iter()
             .find(|(n, _)| *n == name)
             .map(|(_, id)| *id)
@@ -415,6 +583,36 @@ pub fn hierarchy(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) 
         }
     }
     state.tree.selected = cx.selection.primary().map(|e| TreeItem(e.to_bits()));
+    let st = PanelStyles::of(im);
+    match cx.drag {
+        Some(DragHint {
+            entity,
+            target: Some(target),
+        }) => {
+            let what = entity_label(cx.world, entity);
+            let to = match target {
+                DropTarget::Entity(t) => format!("into {}", entity_label(cx.world, t)),
+                DropTarget::Root => "to the top level".to_owned(),
+            };
+            text(im, &st.badge, &format!("Move {what} {to}"));
+        }
+        Some(DragHint { entity, .. }) => {
+            let what = entity_label(cx.world, entity);
+            text(
+                im,
+                &st.tree_text_muted,
+                &format!("Moving {what}: no drop here"),
+            );
+        }
+        // The line is always there: a line that came and went would shift the rows under a drag.
+        None => {
+            text(
+                im,
+                &st.tree_text_muted,
+                "Drag a row onto another to reparent it",
+            );
+        }
+    }
     let mut model = WorldTree { world: cx.world };
     let r = im.tree_view(&mut state.tree, &mut model);
     if let Some(item) = r.selected {
@@ -433,13 +631,46 @@ pub fn hierarchy(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) 
         });
         im.open_context_menu("hierarchy", at);
     }
+    let edit = cx.can_edit();
+    let selected = cx.selection.primary();
     im.context_menu("hierarchy", |im| {
-        if im.menu_item_with("Focus", Some("F"), true).clicked {
-            cx.requests.push(EditorRequest::FocusSelection);
-        }
-        if im.menu_item("Deselect").clicked {
-            cx.requests.push(EditorRequest::ClearSelection);
-        }
+        let mut item =
+            |im: &mut Im<'_>, text: &str, key: Option<&str>, on: bool, req: EditorRequest| {
+                if im.id(text).menu_item_with(text, key, on).clicked {
+                    cx.requests.push(req);
+                }
+            };
+        item(
+            im,
+            "Create empty",
+            None,
+            edit,
+            EditorRequest::CreateEntity { parent: None },
+        );
+        item(
+            im,
+            "Create child",
+            None,
+            edit && selected.is_some(),
+            EditorRequest::CreateEntity { parent: selected },
+        );
+        item(
+            im,
+            "Duplicate",
+            Some("Ctrl+D"),
+            edit && selected.is_some(),
+            EditorRequest::DuplicateSelection,
+        );
+        item(
+            im,
+            "Delete",
+            Some("Del"),
+            edit && selected.is_some(),
+            EditorRequest::DeleteSelection,
+        );
+        im.menu_separator();
+        item(im, "Focus", Some("F"), true, EditorRequest::FocusSelection);
+        item(im, "Deselect", None, true, EditorRequest::ClearSelection);
     });
     (r.list.node, r.list.scroll)
 }
@@ -452,6 +683,7 @@ pub fn inspector(
     im: &mut Im<'_>,
     cx: &mut PanelCx<'_>,
     state: &mut InspectorState,
+    header: &mut Vec<(&'static str, NodeId)>,
 ) -> Vec<(String, NodeId)> {
     let s = PanelStyles::of(im);
     let Some(e) = cx.selection.primary() else {
@@ -461,10 +693,40 @@ pub fn inspector(
     if state.entity != Some(e) {
         state.entity = Some(e);
         state.errors.clear();
+        state.renaming = false;
     }
     let more = cx.selection.len().saturating_sub(1);
+    let edit = cx.can_edit();
+    let name = cx.world.get::<Name>(e).map(|n| n.as_str().to_owned());
     im.row(|im| {
-        text(im, &s.tree_text, &entity_label(cx.world, e));
+        match &name {
+            Some(n) => {
+                if !state.renaming {
+                    n.clone_into(&mut state.name);
+                }
+                let r = im.id("rename").text_field(&mut state.name);
+                header.push(("name", r.node));
+                if r.changed {
+                    state.renaming = true;
+                }
+                // The name is committed when the field loses the keyboard.
+                if state.renaming && !r.focused {
+                    state.renaming = false;
+                    let new = state.name.trim().to_owned();
+                    if edit && !new.is_empty() && new != *n {
+                        cx.requests.push(EditorRequest::RenameEntity {
+                            entity: e,
+                            name: new,
+                        });
+                    } else {
+                        n.clone_into(&mut state.name);
+                    }
+                }
+            }
+            None => {
+                text(im, &s.tree_text, &entity_label(cx.world, e));
+            }
+        }
         text(
             im,
             &s.tree_text_muted,
@@ -472,6 +734,52 @@ pub fn inspector(
         );
         if more > 0 {
             text(im, &s.badge, &format!("+{more} selected"));
+        }
+    });
+    im.row(|im| {
+        for (key, label, names) in [
+            (
+                "add_component",
+                "Add component",
+                addable_components(cx.world, e),
+            ),
+            (
+                "remove_component",
+                "Remove component",
+                removable_components(cx.world, e),
+            ),
+        ] {
+            let r = im.id(key).button(label);
+            header.push((key, r.node));
+            if r.clicked && edit {
+                let at = im
+                    .ui()
+                    .rect(r.node)
+                    .map_or(pragma_ui::core::geometry::Vec2::new(0.0, 0.0), |b| {
+                        pragma_ui::core::geometry::Vec2::new(b.min.x, b.max.y)
+                    });
+                im.open_context_menu(key, at);
+            }
+            im.context_menu(key, |im| {
+                if names.is_empty() {
+                    im.id("none").menu_item_with("(none)", None, false);
+                }
+                for n in &names {
+                    if im.id(n).menu_item(&pretty(n)).clicked {
+                        cx.requests.push(if key == "add_component" {
+                            EditorRequest::AddComponent {
+                                entity: e,
+                                component: n.clone(),
+                            }
+                        } else {
+                            EditorRequest::RemoveComponent {
+                                entity: e,
+                                component: n.clone(),
+                            }
+                        });
+                    }
+                }
+            });
         }
     });
     let model = inspect_entity(cx.world, cx.registry, e, &state.errors);
@@ -608,7 +916,8 @@ pub fn stats(im: &mut Im<'_>, cx: &PanelCx<'_>) {
     });
 }
 
-/// The menu bar: Edit (undo, redo), View (grid, focus), Play, Gizmo. Returns the titles' and
+/// The menu bar: File (new, open, save, save as), Edit (undo, redo, entities), View (grid, focus),
+/// Play, Gizmo. Returns the titles' and
 /// items' nodes by text.
 pub fn menu_bar(
     im: &mut Im<'_>,
@@ -617,6 +926,33 @@ pub fn menu_bar(
 ) -> Vec<(String, NodeId)> {
     let mut nodes: Vec<(String, NodeId)> = Vec::new();
     im.menu_bar(|im| {
+        let edit = cx.can_edit();
+        let selected = cx.selection.primary();
+        let entry = |im: &mut Im<'_>,
+                     text: &str,
+                     key: Option<&str>,
+                     enabled: bool,
+                     nodes: &mut Vec<(String, NodeId)>|
+         -> bool {
+            let r = im.id(text).menu_item_with(text, key, enabled);
+            nodes.push((text.to_owned(), r.node));
+            r.clicked
+        };
+        im.menu("File", |im| {
+            if entry(im, "New", Some("Ctrl+N"), edit, &mut nodes) {
+                state.ask_new(cx.file.dirty, cx.requests);
+            }
+            if entry(im, "Open…", Some("Ctrl+O"), edit, &mut nodes) {
+                state.ask_path(true, cx.file.path.as_deref());
+            }
+            im.menu_separator();
+            if entry(im, "Save", Some("Ctrl+S"), edit, &mut nodes) {
+                state.ask_save(cx.file.path.as_deref(), cx.requests);
+            }
+            if entry(im, "Save As…", Some("Ctrl+Shift+S"), edit, &mut nodes) {
+                state.ask_path(false, cx.file.path.as_deref());
+            }
+        });
         let mut item = |im: &mut Im<'_>,
                         text: &str,
                         key: Option<&str>,
@@ -646,6 +982,39 @@ pub fn menu_bar(
                 Some("Ctrl+Y"),
                 redo,
                 EditorRequest::Redo,
+                &mut nodes,
+            );
+            im.menu_separator();
+            item(
+                im,
+                "Create empty",
+                None,
+                edit,
+                EditorRequest::CreateEntity { parent: None },
+                &mut nodes,
+            );
+            item(
+                im,
+                "Create child",
+                None,
+                edit && selected.is_some(),
+                EditorRequest::CreateEntity { parent: selected },
+                &mut nodes,
+            );
+            item(
+                im,
+                "Duplicate",
+                Some("Ctrl+D"),
+                edit && selected.is_some(),
+                EditorRequest::DuplicateSelection,
+                &mut nodes,
+            );
+            item(
+                im,
+                "Delete",
+                Some("Del"),
+                edit && selected.is_some(),
+                EditorRequest::DeleteSelection,
                 &mut nodes,
             );
             im.menu_separator();
@@ -705,7 +1074,7 @@ pub fn menu_bar(
         });
         if let Some(bar) = im.parent() {
             let mut n = im.ui().tree().first_child(bar);
-            for name in ["Edit", "View", "Play", "Gizmo"] {
+            for name in ["File", "Edit", "View", "Play", "Gizmo"] {
                 let Some(c) = n else { break };
                 nodes.push((name.to_owned(), c));
                 n = im.ui().tree().next_sibling(c);
@@ -743,6 +1112,11 @@ pub fn toolbar(im: &mut Im<'_>, cx: &mut PanelCx<'_>) -> Vec<(&'static str, Node
             _ => "paused",
         };
         text(im, &s.badge, state);
+        text(
+            im,
+            &s.tree_text,
+            &format!("{}{}", cx.file.title, if cx.file.dirty { " •" } else { "" }),
+        );
         let undo = cx
             .history
             .undo_label()
@@ -770,6 +1144,181 @@ pub fn toolbar(im: &mut Im<'_>, cx: &mut PanelCx<'_>) -> Vec<(&'static str, Node
     nodes
 }
 
+/// The dialog strip under the toolbar: a path to type for open / save as, or the warning about
+/// unsaved changes. Returns its fields' and buttons' nodes by name.
+pub fn dialog_strip(
+    im: &mut Im<'_>,
+    cx: &mut PanelCx<'_>,
+    state: &mut PanelState,
+) -> Vec<(&'static str, NodeId)> {
+    let s = PanelStyles::of(im);
+    let mut nodes: Vec<(&'static str, NodeId)> = Vec::new();
+    let mut dialog = std::mem::take(&mut state.dialog);
+    let mut next: Option<Dialog> = None;
+    match &mut dialog {
+        Dialog::None => {}
+        Dialog::Path { open, text: path } => {
+            let bar = im.node();
+            im.style(bar, &s.toolbar);
+            im.children(bar, |im| {
+                text(
+                    im,
+                    &s.tree_text,
+                    if *open {
+                        "Open scene:"
+                    } else {
+                        "Save scene as:"
+                    },
+                );
+                let field = im.id("path").text_field(path);
+                nodes.push(("path", field.node));
+                let ok = im.id("ok").button(if *open { "Open" } else { "Save" });
+                nodes.push(("ok", ok.node));
+                let cancel = im.id("cancel").button("Cancel");
+                nodes.push(("cancel", cancel.node));
+                let target = PathBuf::from(path.trim());
+                if ok.clicked && !path.trim().is_empty() {
+                    if *open && cx.file.dirty {
+                        next = Some(Dialog::Discard(Pending::Open(target)));
+                    } else if *open {
+                        cx.requests.push(EditorRequest::OpenScene {
+                            path: target,
+                            discard: false,
+                        });
+                        next = Some(Dialog::None);
+                    } else {
+                        cx.requests.push(EditorRequest::SaveSceneAs(target));
+                        next = Some(Dialog::None);
+                    }
+                }
+                if cancel.clicked {
+                    next = Some(Dialog::None);
+                }
+            });
+        }
+        Dialog::Discard(pending) => {
+            let bar = im.node();
+            im.style(bar, &s.toolbar);
+            im.children(bar, |im| {
+                text(
+                    im,
+                    &s.tree_text,
+                    &format!("{} has unsaved changes.", cx.file.title),
+                );
+                let request = |discard: bool| match &*pending {
+                    Pending::New => EditorRequest::NewScene { discard },
+                    Pending::Open(path) => EditorRequest::OpenScene {
+                        path: path.clone(),
+                        discard,
+                    },
+                };
+                if cx.file.path.is_some() {
+                    let save = im.id("save").button("Save and continue");
+                    nodes.push(("save", save.node));
+                    if save.clicked {
+                        cx.requests.push(EditorRequest::SaveScene);
+                        cx.requests.push(request(false));
+                        next = Some(Dialog::None);
+                    }
+                }
+                let discard = im.id("discard").button("Discard changes");
+                nodes.push(("discard", discard.node));
+                if discard.clicked {
+                    cx.requests.push(request(true));
+                    next = Some(Dialog::None);
+                }
+                let cancel = im.id("cancel").button("Cancel");
+                nodes.push(("cancel", cancel.node));
+                if cancel.clicked {
+                    next = Some(Dialog::None);
+                }
+            });
+        }
+    }
+    state.dialog = next.unwrap_or(dialog);
+    if let Some(n) = cx.notice {
+        text(im, &s.error, n);
+    }
+    nodes
+}
+
+/// The timeline: while a session runs, its frame count; afterwards a slider over the recorded
+/// frames with rewind, step, play / pause and close. The runner replays the frames
+/// (`Editor::next_replay_input`). Returns the nodes by name.
+pub fn timeline(im: &mut Im<'_>, cx: &mut PanelCx<'_>) -> Vec<(&'static str, NodeId)> {
+    let s = PanelStyles::of(im);
+    let mut nodes: Vec<(&'static str, NodeId)> = Vec::new();
+    if let Some(n) = cx.timeline.recording {
+        text(im, &s.badge, &format!("recording · {n} frames"));
+        text(
+            im,
+            &s.tree_text_muted,
+            "Stop the simulation to scrub through the recorded frames.",
+        );
+        return nodes;
+    }
+    let Some((len, cursor, target)) = cx.timeline.replay else {
+        text(
+            im,
+            &s.tree_text_muted,
+            "Nothing recorded: press Play, then Stop.",
+        );
+        return nodes;
+    };
+    let running = cursor < target;
+    text(
+        im,
+        &s.mono,
+        &format!(
+            "frame {cursor} / {len}{}",
+            if running {
+                format!(" · going to {target}")
+            } else {
+                String::new()
+            }
+        ),
+    );
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    {
+        let mut at = target as f32;
+        let r = im
+            .id("scrub")
+            .slider("", &mut at, 0.0..=(len as f32).max(1.0));
+        nodes.push(("scrub", r.node));
+        if r.changed {
+            cx.requests
+                .push(EditorRequest::TimelineSeek(at.round().max(0.0) as usize));
+        }
+    }
+    im.row(|im| {
+        let mut button = |im: &mut Im<'_>, name: &'static str, label: &str, req: EditorRequest| {
+            let r = im.id(name).button(label);
+            nodes.push((name, r.node));
+            if r.clicked {
+                cx.requests.push(req);
+            }
+        };
+        button(im, "rewind", "Rewind", EditorRequest::TimelineRewind);
+        button(im, "step", "Step", EditorRequest::TimelineStep(1));
+        if running {
+            button(im, "play", "Pause", EditorRequest::TimelinePause);
+        } else {
+            button(im, "play", "Play", EditorRequest::TimelineSeek(len));
+        }
+        button(im, "close", "Close", EditorRequest::TimelineClose);
+    });
+    text(
+        im,
+        &s.tree_text_muted,
+        "Editing resumes at frame 0; Close puts the world back to the start.",
+    );
+    nodes
+}
+
 /// Marks a UI whose widget theme the editor set.
 #[derive(Debug)]
 struct CompactTheme;
@@ -778,7 +1327,11 @@ struct CompactTheme;
 #[must_use]
 pub fn compact_theme() -> pragma_ui::widgets::Theme {
     let mut t = pragma_ui::widgets::Theme::dark();
-    t.field_width = 140.0;
+    t.field_width = 200.0;
+    // The name column holds the longest field labels ("Linear damping") and the slider's track
+    // plus its number and unit fit the value column of a docked inspector (DECISIONS.md #19).
+    t.property_name_width = 132.0;
+    t.slider_width = 84.0;
     t.widget_padding_x = 8.0;
     t.spacing = 5.0;
     t
@@ -795,6 +1348,7 @@ pub fn dock(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) -> Do
     im.app_root(|im| {
         nodes.menus = menu_bar(im, cx, state);
         nodes.buttons = toolbar(im, cx);
+        nodes.dialog = dialog_strip(im, cx, state);
         let mut layout = std::mem::replace(&mut state.layout, DockLayout::new(DockNode::tabs(&[])));
         let r = im.dock(&mut layout, &tab_title, |im, tab| match tab {
             tabs::HIERARCHY => nodes.tree_list = Some(hierarchy(im, cx, state)),
@@ -802,9 +1356,12 @@ pub fn dock(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) -> Do
                 let (texture, size) = cx.viewport;
                 nodes.viewport = Some(im.viewport(texture, size));
             }
-            tabs::INSPECTOR => nodes.fields = inspector(im, cx, &mut state.inspector),
+            tabs::INSPECTOR => {
+                nodes.fields = inspector(im, cx, &mut state.inspector, &mut nodes.header);
+            }
             tabs::LOG => log(im, cx, state),
             tabs::STATS => stats(im, cx),
+            tabs::TIMELINE => nodes.timeline = timeline(im, cx),
             _ => {}
         });
         state.layout = layout;

@@ -34,6 +34,12 @@ pub enum EditorError {
     /// A command group was ended or nested wrongly.
     #[error("command group: {0}")]
     Group(&'static str),
+    /// A scene file could not be saved or loaded, or a snapshot could not be taken or restored.
+    #[error("scene: {0}")]
+    Scene(String),
+    /// The action is not allowed in the current mode (editing while the simulation runs).
+    #[error("{0}")]
+    Mode(&'static str),
     /// The viewport host failed.
     #[error("viewport: {0}")]
     Viewport(String),

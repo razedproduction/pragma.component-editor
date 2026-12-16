@@ -15,8 +15,12 @@ It is a **library, not the engine**. The editor program (`pragma-editor`) is ass
 play / pause / step, the viewport contract, the viewport camera, translate and rotate gizmos,
 picking, and the hierarchy, inspector, log, stats and toolbar panels in a docked layout, all
 headless. The inspector is a property grid over the runtime's type registry, the panels use the
-UI's tree, virtualized lists, menus, docking and viewport node (DECISIONS #13, #14). See the
-[roadmap](docs/roadmap.md).
+UI's tree, virtualized lists, menus, docking and viewport node (DECISIONS #13, #14).
+
+**Editing and debugging (stage E4, M2) is in too:** scenes (File menu, unsaved-changes warning),
+play mode that restores the world on stop, entity and component operations with undo,
+reparenting by dragging in the hierarchy, and a replay timeline over the recorded frames
+(DECISIONS #15–#19). See the [roadmap](docs/roadmap.md).
 
 | Crate | Contents |
 |---|---|
@@ -25,11 +29,11 @@ UI's tree, virtualized lists, menus, docking and viewport node (DECISIONS #13, #
 | `pragma_editor` | `Editor`, `EditorModule`, the `editor_demo` example |
 
 ```text
-cargo run --release -p pragma_editor --example editor_demo -- target/editor-e3-media
+cargo run --release -p pragma_editor --example editor_demo -- target/editor-e4-media
 ```
 
 runs a scripted session headless (select, gizmo move, inspector edit, rotate, undo, redo, pick,
-focus, play) and writes screenshots and video frames; CI uploads them as `editor-e3-media`.
+focus, play, stop and restore, timeline, reparent, duplicate, add a component, save and open) and writes screenshots and video frames; CI uploads them as `editor-e4-media`.
 
 ## Place in the stack
 

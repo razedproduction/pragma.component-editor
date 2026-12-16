@@ -489,3 +489,496 @@ fn camera_focus_and_wheel() {
     s.step(&[]);
     assert!(s.editor.camera.distance() < d);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Editing and debugging (E4): scenes, play mode, entity operations, timeline.
+// ---------------------------------------------------------------------------------------------
+
+use pragma_editor::core::pragma_runtime::prelude::{FrameInput, Reflect};
+use pragma_editor::panels::{Dialog, Pending};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Reflect)]
+#[reflect(name = "game.Health")]
+struct Health {
+    current: f32,
+    max: f32,
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pragma_editor_e4_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+impl Session {
+    /// A session whose registry also knows `Name`, `Health` and the scene types.
+    fn e4() -> Self {
+        let mut s = Self::new();
+        TypeRegistry::update(&mut s.world, |r| {
+            r.register_component::<Name>()?;
+            r.register_component::<Health>()?;
+            pragma_editor::core::pragma_runtime::scene::register_types(r)
+        })
+        .unwrap();
+        s
+    }
+
+    fn request(&mut self, r: EditorRequest) {
+        self.editor.request(r);
+        self.step(&[]);
+    }
+
+    fn click_node(&mut self, n: pragma_ui::core::id::NodeId) {
+        let r = self.rect(Some(n));
+        self.click(r.center());
+    }
+
+    fn name(&self, e: Entity) -> String {
+        self.world
+            .get::<Name>(e)
+            .map_or(String::new(), |n| n.as_str().to_owned())
+    }
+
+    fn by_name(&self, name: &str) -> Option<Entity> {
+        pragma_editor::panels::hierarchy_rows(&self.world)
+            .iter()
+            .find(|r| r.label == name)
+            .map(|r| r.entity)
+    }
+
+    fn move_crate(&mut self, x: f32) {
+        self.request(EditorRequest::SetField {
+            entity: self.entities[0],
+            component: TRANSFORM.into(),
+            path: "translation".into(),
+            value: pragma_editor::core::vec3_value(Vec3::new(x, 0.5, 0.0)),
+        });
+    }
+}
+
+#[test]
+fn scenes_save_open_and_track_unsaved_changes() {
+    let mut s = Session::e4();
+    let path = scratch("forest.scene");
+    assert!(!s.editor.is_dirty());
+    s.move_crate(4.0);
+    assert!(s.editor.is_dirty());
+    // Saving needs a file: Save without one is refused, Save As works and cleans.
+    s.request(EditorRequest::SaveScene);
+    assert_eq!(s.editor.errors(), 1);
+    s.request(EditorRequest::SaveSceneAs(path.clone()));
+    assert!(!s.editor.is_dirty());
+    assert_eq!(s.editor.document().title(), "forest.scene");
+    // Edit, undo back to the saved point: clean again; edit again: dirty.
+    s.move_crate(5.0);
+    assert!(s.editor.is_dirty());
+    s.request(EditorRequest::Undo);
+    assert!(!s.editor.is_dirty());
+    s.move_crate(6.0);
+    assert!(s.editor.is_dirty());
+    // A new scene is refused with unsaved changes, and goes through with `discard`.
+    s.request(EditorRequest::NewScene { discard: false });
+    assert_eq!(s.editor.errors(), 2);
+    assert!(s.by_name("Crate").is_some());
+    s.request(EditorRequest::NewScene { discard: true });
+    assert!(pragma_editor::panels::hierarchy_rows(&s.world).is_empty());
+    assert_eq!(s.editor.history.undo_len(), 0);
+    assert!(!s.editor.is_dirty());
+    // Opening the file brings the saved state back (the crate at x = 4), with the hierarchy.
+    s.request(EditorRequest::OpenScene {
+        path: path.clone(),
+        discard: false,
+    });
+    let crate_box = s.by_name("Crate").unwrap();
+    assert_eq!(
+        s.world.get::<Transform>(crate_box).unwrap().translation.x,
+        4.0
+    );
+    let lamp = s.by_name("Lamp").unwrap();
+    let pillar = s.by_name("Pillar").unwrap();
+    assert_eq!(
+        s.world
+            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(lamp)
+            .map(|p| p.get()),
+        Some(pillar)
+    );
+    assert!(!s.editor.is_dirty());
+    // A missing file is a warning, not a crash, and the scene stays.
+    s.request(EditorRequest::OpenScene {
+        path: scratch("missing.scene"),
+        discard: true,
+    });
+    assert_eq!(s.editor.errors(), 3);
+    assert!(s.by_name("Crate").is_some());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn unsaved_changes_warning_and_the_path_dialog_drive_the_file_menu() {
+    let mut s = Session::e4();
+    let path = scratch("dialog.scene");
+    // Ctrl+N on a clean scene needs no warning; with an edit it asks first.
+    s.move_crate(2.0);
+    s.key('n', Modifiers::CTRL);
+    assert_eq!(s.editor.panels.dialog, Dialog::Discard(Pending::New));
+    assert!(s.by_name("Crate").is_some());
+    let cancel = s.editor.nodes().dialog("cancel").expect("cancel button");
+    s.click_node(cancel);
+    assert_eq!(s.editor.panels.dialog, Dialog::None);
+    // Save As through the strip: type nothing, the proposed name is saved.
+    s.key('s', Modifiers::CTRL | Modifiers::SHIFT);
+    s.editor.panels.dialog = Dialog::Path {
+        open: false,
+        text: path.display().to_string(),
+    };
+    s.step(&[]);
+    let ok = s.editor.nodes().dialog("ok").expect("ok button");
+    s.click_node(ok);
+    assert!(path.exists());
+    assert!(!s.editor.is_dirty());
+    // Ctrl+S saves to the file now without asking.
+    s.move_crate(3.0);
+    s.key('s', Modifiers::CTRL);
+    assert!(!s.editor.is_dirty());
+    // Opening another scene while dirty goes through the warning: discard throws the edit away.
+    s.move_crate(9.0);
+    s.editor.panels.dialog = Dialog::Path {
+        open: true,
+        text: path.display().to_string(),
+    };
+    s.step(&[]);
+    let ok = s.editor.nodes().dialog("ok").unwrap();
+    s.click_node(ok);
+    assert_eq!(
+        s.editor.panels.dialog,
+        Dialog::Discard(Pending::Open(path.clone()))
+    );
+    let discard = s.editor.nodes().dialog("discard").unwrap();
+    s.click_node(discard);
+    s.step(&[]);
+    assert_eq!(s.editor.panels.dialog, Dialog::None);
+    let crate_box = s.by_name("Crate").unwrap();
+    assert_eq!(
+        s.world.get::<Transform>(crate_box).unwrap().translation.x,
+        3.0
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn play_restores_the_world_and_remaps_selection_and_history() {
+    let mut s = Session::e4();
+    let barrel = s.entities[3];
+    // An undo step that holds the barrel, and the barrel selected.
+    s.request(EditorRequest::SetField {
+        entity: barrel,
+        component: TRANSFORM.into(),
+        path: "translation".into(),
+        value: pragma_editor::core::vec3_value(Vec3::new(7.0, 0.5, 1.0)),
+    });
+    s.request(EditorRequest::Select {
+        entity: barrel,
+        mode: SelectMode::Replace,
+    });
+    let before = hash_world(&s.world);
+    let steps = s.editor.history.undo_len();
+    s.request(EditorRequest::Play);
+    assert_eq!(s.editor.play.state(), PlayState::Playing);
+    // The simulation: moves the crate, deletes the barrel, makes an entity.
+    s.world.despawn(barrel).unwrap();
+    let extra = s
+        .world
+        .spawn_bundle((Name::new("Bullet"), Transform::IDENTITY))
+        .unwrap();
+    for i in 1..=4u64 {
+        let mut input = FrameInput::at(Duration::from_millis(16 * i));
+        input.control.extend(s.editor.take_control_events());
+        s.editor.record_input(&input);
+    }
+    // Tweaks in play do not reach the history; undo, redo and entity operations are frozen.
+    s.request(EditorRequest::SetField {
+        entity: s.entities[0],
+        component: TRANSFORM.into(),
+        path: "translation".into(),
+        value: pragma_editor::core::vec3_value(Vec3::new(50.0, 0.0, 0.0)),
+    });
+    assert_eq!(s.editor.history.undo_len(), steps);
+    let errors = s.editor.errors();
+    s.request(EditorRequest::Undo);
+    s.request(EditorRequest::DeleteSelection);
+    s.request(EditorRequest::CreateEntity { parent: None });
+    assert_eq!(s.editor.errors(), errors + 3);
+    s.request(EditorRequest::Stop);
+    assert_eq!(s.editor.play.state(), PlayState::Editing);
+    // Back as it was: the crate where it was, the bullet gone, the barrel back under a new id
+    // with the selection and the undo step following it.
+    assert!(!s.world.contains(extra));
+    assert!(!s.world.contains(barrel));
+    let barrel2 = s.by_name("Barrel").unwrap();
+    assert_ne!(barrel2, barrel);
+    assert_eq!(s.editor.selection.entities(), &[barrel2]);
+    let after: Vec<_> = hash_world(&s.world)
+        .into_iter()
+        .map(|(_, v, n)| (v, n))
+        .collect();
+    let mut want: Vec<_> = before.into_iter().map(|(_, v, n)| (v, n)).collect();
+    let mut got = after;
+    want.sort();
+    got.sort();
+    assert_eq!(got, want);
+    assert_eq!(s.editor.history.undo_len(), steps);
+    assert!(!s.editor.is_dirty() || steps > 0);
+    s.request(EditorRequest::Undo);
+    assert_eq!(
+        s.world.get::<Transform>(barrel2).unwrap().translation.x,
+        3.0
+    );
+    // The recording of the session is there to scrub.
+    assert_eq!(s.editor.replay().map(|r| r.len()), Some(4));
+}
+
+#[test]
+fn entity_operations_are_undoable() {
+    let mut s = Session::e4();
+    let base = hash_world(&s.world);
+    let count = |s: &Session| pragma_editor::panels::hierarchy_rows(&s.world).len();
+    // Create under the selection.
+    s.request(EditorRequest::Select {
+        entity: s.entities[0],
+        mode: SelectMode::Replace,
+    });
+    s.request(EditorRequest::CreateEntity {
+        parent: Some(s.entities[0]),
+    });
+    assert_eq!(count(&s), 5);
+    let created = s.editor.selection.primary().unwrap();
+    assert_eq!(s.name(created), "Entity");
+    s.request(EditorRequest::RenameEntity {
+        entity: created,
+        name: "Spawner".into(),
+    });
+    assert_eq!(s.name(created), "Spawner");
+    s.request(EditorRequest::RenameEntity {
+        entity: created,
+        name: "  ".into(),
+    });
+    assert_eq!(s.name(created), "Spawner");
+    // Duplicate the pillar with its lamp: the copies follow the originals and are selected.
+    s.request(EditorRequest::Select {
+        entity: s.entities[1],
+        mode: SelectMode::Replace,
+    });
+    s.request(EditorRequest::DuplicateSelection);
+    assert_eq!(count(&s), 7);
+    let copy = s.by_name("Pillar (copy)").unwrap();
+    assert_eq!(s.editor.selection.entities(), &[copy]);
+    let copy_lamp = pragma_editor::panels::hierarchy_rows(&s.world)
+        .iter()
+        .find(|r| r.entity != s.entities[2] && r.label == "Lamp")
+        .unwrap()
+        .entity;
+    assert_eq!(
+        s.world
+            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(copy_lamp)
+            .map(|p| p.get()),
+        Some(copy)
+    );
+    // Delete the original pillar (and its lamp), then undo everything back to the start.
+    s.request(EditorRequest::Select {
+        entity: s.entities[1],
+        mode: SelectMode::Replace,
+    });
+    s.request(EditorRequest::DeleteSelection);
+    assert_eq!(count(&s), 5);
+    assert!(s.editor.selection.is_empty());
+    for _ in 0..4 {
+        s.request(EditorRequest::Undo);
+    }
+    assert_eq!(s.editor.history.undo_len(), 0);
+    let names = |s: &Session| {
+        let mut v: Vec<_> = hash_world(&s.world)
+            .into_iter()
+            .map(|(_, h, n)| (h, n))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut want: Vec<_> = base.into_iter().map(|(_, h, n)| (h, n)).collect();
+    want.sort();
+    assert_eq!(names(&s), want);
+    // And forward again: four redos reach the state after the delete.
+    for _ in 0..4 {
+        s.request(EditorRequest::Redo);
+    }
+    assert_eq!(count(&s), 5);
+    assert_eq!(s.editor.errors(), 1);
+}
+
+#[test]
+fn hierarchy_drag_reparents_and_undo_puts_it_back() {
+    let mut s = Session::e4();
+    let (crate_box, barrel, pillar) = (s.entities[0], s.entities[3], s.entities[1]);
+    let parent_of = |s: &Session, e: Entity| {
+        s.world
+            .get::<pragma_editor::core::pragma_runtime::prelude::Parent>(e)
+            .map(|p| p.get())
+    };
+    // Drag the barrel row onto the pillar row.
+    let (from, to) = (s.row(barrel), s.row(pillar));
+    s.drag(from, to, 8);
+    assert_eq!(parent_of(&s, barrel), Some(pillar));
+    assert_eq!(s.editor.history.undo_label().as_deref(), Some("Reparent"));
+    // The pillar's lamp comes first; the barrel is its last child.
+    let kids = s
+        .world
+        .get::<pragma_editor::core::pragma_runtime::prelude::Children>(pillar)
+        .unwrap()
+        .as_slice()
+        .to_vec();
+    assert_eq!(kids, [s.entities[2], barrel]);
+    s.request(EditorRequest::Undo);
+    assert_eq!(parent_of(&s, barrel), None);
+    // Dragging onto a descendant is refused by the editor: nothing happens.
+    let (from, to) = (s.row(pillar), s.row(s.entities[2]));
+    s.drag(from, to, 8);
+    assert_eq!(parent_of(&s, pillar), None);
+    // Drop below the rows: the lamp becomes a root.
+    let lamp = s.entities[2];
+    let from = s.row(lamp);
+    let (list, _) = s.editor.nodes().tree_list.unwrap();
+    let r = s.rect(Some(list));
+    s.drag(from, Vec2::new(from.x, r.max.y - 4.0), 8);
+    assert_eq!(parent_of(&s, lamp), None);
+    assert_eq!(parent_of(&s, crate_box), None);
+}
+
+#[test]
+fn components_are_added_from_the_registry_and_removed_with_undo() {
+    let mut s = Session::e4();
+    let e = s.entities[0];
+    s.request(EditorRequest::Select {
+        entity: e,
+        mode: SelectMode::Replace,
+    });
+    // The inspector's menu lists what the registry offers and the entity lacks.
+    let addable = pragma_editor::core::addable_components(&s.world, e);
+    assert!(addable.contains(&"game.Health".to_owned()), "{addable:?}");
+    assert!(!addable.contains(&TRANSFORM.to_owned()));
+    let add = s.editor.nodes().header("add_component").unwrap();
+    s.click_node(add);
+    s.step(&[]);
+    s.request(EditorRequest::AddComponent {
+        entity: e,
+        component: "game.Health".into(),
+    });
+    assert_eq!(
+        s.world.get::<Health>(e),
+        Some(&Health {
+            current: 0.0,
+            max: 0.0
+        })
+    );
+    // Adding it twice is refused.
+    s.request(EditorRequest::AddComponent {
+        entity: e,
+        component: "game.Health".into(),
+    });
+    assert_eq!(s.editor.errors(), 1);
+    s.request(EditorRequest::SetField {
+        entity: e,
+        component: "game.Health".into(),
+        path: "max".into(),
+        value: pragma_editor::core::pragma_runtime::prelude::Value::F32(10.0),
+    });
+    s.request(EditorRequest::RemoveComponent {
+        entity: e,
+        component: "game.Health".into(),
+    });
+    assert!(s.world.get::<Health>(e).is_none());
+    s.request(EditorRequest::Undo);
+    assert_eq!(s.world.get::<Health>(e).map(|h| h.max), Some(10.0));
+    s.request(EditorRequest::Undo);
+    s.request(EditorRequest::Undo);
+    assert!(s.world.get::<Health>(e).is_none());
+}
+
+#[test]
+fn timeline_scrubs_the_recorded_frames_from_the_start_snapshot() {
+    let mut s = Session::e4();
+    let crate_box = s.entities[0];
+    let x = |s: &Session| s.world.get::<Transform>(crate_box).unwrap().translation.x;
+    // The timeline sits in the tab next to the log.
+    let tab = s
+        .editor
+        .nodes()
+        .tabs
+        .iter()
+        .find(|(t, _)| *t == pragma_editor::panels::tabs::TIMELINE)
+        .map(|(_, n)| *n)
+        .unwrap();
+    s.click_node(tab);
+    s.request(EditorRequest::Play);
+    // A "runner": each frame the crate moves one unit along x, and the input is recorded.
+    for i in 1..=5u64 {
+        let mut input = FrameInput::at(Duration::from_millis(16 * i));
+        input.control.extend(s.editor.take_control_events());
+        s.editor.record_input(&input);
+        s.world
+            .get_mut::<Transform>(crate_box)
+            .unwrap()
+            .translation
+            .x += 1.0;
+    }
+    assert_eq!(x(&s), 5.0);
+    s.request(EditorRequest::Stop);
+    assert_eq!(x(&s), 0.0);
+    let replay = s.editor.replay().unwrap();
+    assert_eq!((replay.len(), replay.cursor()), (5, 0));
+    // The runner drives the replay: frames come from the recording, the simulation is the same.
+    let run = |s: &mut Session| {
+        let mut input = FrameInput::new();
+        while s.editor.next_replay_input(&mut input) {
+            s.world
+                .get_mut::<Transform>(crate_box)
+                .unwrap()
+                .translation
+                .x += 1.0;
+        }
+    };
+    s.request(EditorRequest::TimelineSeek(3));
+    run(&mut s);
+    assert_eq!(x(&s), 3.0);
+    // Edits are refused part way through a replay.
+    s.request(EditorRequest::SetField {
+        entity: crate_box,
+        component: TRANSFORM.into(),
+        path: "translation".into(),
+        value: pragma_editor::core::vec3_value(Vec3::ZERO),
+    });
+    assert_eq!(s.editor.errors(), 1);
+    // Scrubbing back restores the start, and the frames run again to the new target.
+    s.request(EditorRequest::TimelineSeek(2));
+    assert_eq!(x(&s), 0.0);
+    run(&mut s);
+    assert_eq!(x(&s), 2.0);
+    s.request(EditorRequest::TimelineStep(1));
+    run(&mut s);
+    assert_eq!(x(&s), 3.0);
+    s.request(EditorRequest::TimelineSeek(5));
+    s.request(EditorRequest::TimelinePause);
+    run(&mut s);
+    assert_eq!(x(&s), 3.0);
+    // The panel's buttons queue the same requests.
+    let step = s.editor.nodes().timeline("step").unwrap();
+    s.click_node(step);
+    run(&mut s);
+    assert_eq!(x(&s), 4.0);
+    let close = s.editor.nodes().timeline("close").unwrap();
+    s.click_node(close);
+    assert_eq!(x(&s), 0.0);
+    assert!(s.editor.replay().is_none());
+    // Back to editing: an edit is a step of the history again.
+    s.move_crate(1.5);
+    assert_eq!(s.editor.history.undo_len(), 1);
+}

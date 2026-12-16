@@ -35,6 +35,28 @@ pub struct Spin {
     pub speed: f32,
 }
 
+/// A physical body: long field names, ranges (sliders) and units, to check the inspector's
+/// layout (the E3 screenshots cut such labels and values off).
+#[derive(Debug, Clone, Copy, PartialEq, Reflect)]
+#[reflect(
+    crate = "pragma_editor::core::pragma_runtime::reflect",
+    name = "demo.Body"
+)]
+pub struct Body {
+    /// Velocity loss per second.
+    #[reflect(min = 0.0, max = 1.0, step = 0.01)]
+    pub linear_damping: f32,
+    /// Mass per volume.
+    #[reflect(min = 0.0, max = 20000.0, step = 10.0, unit = "kg/m³")]
+    pub density: f32,
+    /// Collision radius.
+    #[reflect(min = 0.01, max = 5.0, step = 0.01, unit = "m")]
+    pub radius: f32,
+    /// Surface friction.
+    #[reflect(min = 0.0, max = 2.0, step = 0.01)]
+    pub friction: f32,
+}
+
 /// The game: spins every `Spin` in `FixedUpdate`.
 pub struct Game;
 
@@ -92,7 +114,8 @@ pub fn spawn(world: &mut World) -> Result<Scene, Box<dyn std::error::Error>> {
     // through the registry.
     TypeRegistry::update(world, |r| {
         r.register_component::<Shape>()?;
-        r.register_component::<Spin>()
+        r.register_component::<Spin>()?;
+        r.register_component::<Body>()
     })?;
     let crate_box = world.spawn_bundle((
         Name::new("Crate"),
@@ -105,6 +128,12 @@ pub fn spawn(world: &mut World) -> Result<Scene, Box<dyn std::error::Error>> {
         Transform::from_xyz(-3.0, 1.25, -1.0),
         GlobalTransform::IDENTITY,
         shape(Vec3::new(0.4, 1.25, 0.4), [0x7d, 0x8c, 0xa8]),
+        Body {
+            linear_damping: 0.05,
+            density: 2400.0,
+            radius: 0.4,
+            friction: 0.6,
+        },
     ))?;
     let lamp = world.spawn_bundle((
         Name::new("Lamp"),

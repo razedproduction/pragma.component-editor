@@ -20,6 +20,7 @@ pragma_ui = { workspace = true, features = ["widgets", "bundled-font"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+pragma_runtime_reflect = { workspace = true }
 tracing-subscriber = { workspace = true }
 # The `editor_demo` example's PNG output (development only, pure Rust).
 png = { workspace = true }

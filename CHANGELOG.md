@@ -4,6 +4,35 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ## [Unreleased]
 
+### Added
+
+- Editing and debugging, stage E4 of the engine (roadmap M2, DECISIONS #15–#19):
+  - Scenes: File > New / Open / Save / Save As through the runtime's scene text encoding, a path
+    strip of UI widgets, the unsaved-changes marker and warning (`SceneDocument`, `new_scene`,
+    `open_scene`, `save_scene`, `CommandStack::mark_clean` / `is_clean`, `Editor::is_dirty`).
+  - Play mode with restore: a runtime snapshot before Play, restore on Stop; selection and history
+    follow entities that came back with new ids; the history is frozen while the simulation
+    runs (`PlaySession`, `Editor::record_input`).
+  - Entity operations as commands: `CreateEntity`, `DeleteEntities`, `DuplicateEntities`,
+    `Reparent` (keeps the world transform), `AddComponent`, `RemoveComponent`, rename;
+    `CommandCx::remapped`, `EditorCommand::remap_entities`, `CommandStack::remap_entities`,
+    `Selection::remap`; hierarchy context menu, Edit menu, Delete and Ctrl+D; reparent by dragging
+    a hierarchy row; the inspector's name field and Add / Remove component menus from the registry
+    (`addable_components`, `removable_components`, `default_value`).
+  - The replay timeline panel over the recorded `FrameInput`s (`Replay`,
+    `Editor::next_replay_input`, `EditorRequest::Timeline*`, `PlayControl::hold_clock`).
+  - `EditorRequest` variants for all of the above; `EditorError::Scene` and `Mode`.
+  - Tests: undo / redo of every entity operation, play and restore with remapped history and
+    selection, the file menu and its warning, the drag in the hierarchy, components, the
+    timeline's scrubbing; `editor_demo` scripts all of it with checks and screenshots.
+
+### Changed
+
+- `pragma_runtime` pinned to the merge of runtime M4 (`077aec1`, 0.4.0) with its `scene` feature.
+- The inspector's layout (DECISIONS #19): wider name column, narrower sliders, tooltips for long
+  labels, a wider dock. The editor's `Name` field is edited in the inspector header.
+- CI: the media artifact is `editor-e4-media`.
+
 ### Changed
 
 - Dependencies: `pragma_ui` pinned to the merge of ui PR #6 (`fd6eca4`), which pins renderer R3
