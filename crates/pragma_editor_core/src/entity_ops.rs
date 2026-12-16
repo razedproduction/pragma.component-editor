@@ -137,6 +137,29 @@ fn id_of(w: &World, e: Entity) -> Result<SceneId, EditorError> {
         .ok_or(EditorError::MissingEntity(e))
 }
 
+// A recursive or unfamiliar shape must still be inspected. Bound the total
+// metadata walk per registration, including repeated nested fields.
+fn may_reference_entity(info: TypeInfo, budget: &mut usize) -> bool {
+    let Some(left) = budget.checked_sub(1) else {
+        return true;
+    };
+    *budget = left;
+    match info.kind() {
+        TypeKind::Primitive(kind) => matches!(kind, PrimitiveKind::Entity),
+        TypeKind::Struct { fields, .. } => {
+            fields.iter().any(|f| may_reference_entity(f.ty(), budget))
+        }
+        TypeKind::Enum { variants } => variants.iter().any(|v| {
+            v.fields()
+                .iter()
+                .any(|f| may_reference_entity(f.ty(), budget))
+        }),
+        TypeKind::List { item } => may_reference_entity(item(), budget),
+        TypeKind::Option { some } => may_reference_entity(some(), budget),
+        _ => true,
+    }
+}
+
 impl Subtree {
     fn capture(world: &mut World, ids: &[SceneId]) -> Result<Self, EditorError> {
         let roots = ids
@@ -176,14 +199,26 @@ impl Subtree {
     // Runtime subset capture omits references across its boundary. Keep just the
     // affected writable components, encoding their targets like scene data.
     fn save_links(&mut self, w: &World) -> Result<(), EditorError> {
-        let inside: BTreeSet<_> = self.scene.entities.iter().map(|e| SceneId(e.id)).collect();
-        let types = TypeRegistry::from_world(w);
         self.links.clear();
+        let types = TypeRegistry::from_world(w);
+        let candidates: BTreeSet<_> = types
+            .iter()
+            .filter(|r| {
+                r.is_component()
+                    && !r.info().is_read_only()
+                    && may_reference_entity(*r.info(), &mut 64)
+            })
+            .map(|r| r.name())
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let inside: BTreeSet<_> = self.scene.entities.iter().map(|e| SceneId(e.id)).collect();
         for e in pragma_runtime::scene::all_entities(w).map_err(ecs)? {
             let owner = id_of(w, e)?;
             for reg in types
                 .components_of(w, e)
-                .filter(|r| !r.info().is_read_only())
+                .filter(|r| candidates.contains(r.name()))
             {
                 let mut value = types.reflect(w, e, reg.name())?.to_value();
                 let mut slots = Vec::new();

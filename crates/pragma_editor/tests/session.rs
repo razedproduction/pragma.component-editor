@@ -1129,3 +1129,44 @@ fn delete_conflict_keeps_undo_and_restores_multi_selection_on_retry() {
     assert_eq!(s.name(child), "Lamp");
     assert_eq!(s.editor.history.undo_len(), 0);
 }
+
+#[derive(Debug, Clone, PartialEq, Reflect)]
+#[reflect(name = "game.Links")]
+struct Links {
+    targets: Vec<Option<Entity>>,
+    revision: u32,
+}
+
+#[test]
+fn undo_repairs_only_crossing_slots_in_nested_values() {
+    let mut s = Session::e4();
+    TypeRegistry::update(&mut s.world, |r| r.register_component::<Links>()).unwrap();
+    let owner = resolve(&s.world, s.entities[0]).unwrap();
+    let child = s.entities[2];
+    let target = resolve(&s.world, child).unwrap();
+    s.world
+        .insert(
+            owner,
+            Links {
+                targets: vec![None, Some(owner), Some(target), Some(target)],
+                revision: 1,
+            },
+        )
+        .unwrap();
+    s.request(EditorRequest::Select {
+        entity: s.entities[1],
+        mode: SelectMode::Replace,
+    });
+    s.request(EditorRequest::DeleteSelection);
+    s.world.get_mut::<Links>(owner).unwrap().revision = 2;
+    s.request(EditorRequest::Undo);
+    let live = resolve(&s.world, child).unwrap();
+    assert_ne!(target, live);
+    assert_eq!(
+        s.world.get::<Links>(owner),
+        Some(&Links {
+            targets: vec![None, Some(owner), Some(live), Some(live)],
+            revision: 2
+        })
+    );
+}
