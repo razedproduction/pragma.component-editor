@@ -7,7 +7,8 @@
 
 use std::collections::VecDeque;
 
-use pragma_editor::core::pragma_ecs::{Entity, Query, World};
+use pragma_editor::core::SceneId;
+use pragma_editor::core::pragma_ecs::{Query, World};
 use pragma_editor::core::pragma_runtime::prelude::GlobalTransform;
 use pragma_editor::prelude::*;
 use pragma_math::{Mat4, Vec3, Vec4};
@@ -17,7 +18,7 @@ use crate::scene::Shape;
 const SS: u32 = 2;
 
 struct Item {
-    entity: Entity,
+    entity: SceneId,
     world: Mat4,
     half: Vec3,
     color: Vec3,
@@ -35,7 +36,7 @@ pub struct SoftViewport {
     frame: u64,
     next_ticket: u64,
     picks: VecDeque<(PickTicket, u32, u32, u8)>,
-    answered: Vec<(PickTicket, Option<Entity>)>,
+    answered: Vec<(PickTicket, Option<SceneId>)>,
     /// Picks answered so far.
     pub picks_answered: u32,
 }
@@ -60,10 +61,10 @@ impl SoftViewport {
     /// Extracts the boxes to draw (what the engine's extraction does for the renderer).
     pub fn sync(&mut self, world: &World) {
         self.items.clear();
-        if let Ok(mut q) = Query::<(Entity, &GlobalTransform, &Shape)>::new()
+        if let Ok(mut q) = Query::<(&SceneId, &GlobalTransform, &Shape)>::new()
             && let Ok(it) = q.iter(world)
         {
-            for (entity, g, s) in it {
+            for (&entity, g, s) in it {
                 if s.visible {
                     self.items.push(Item {
                         entity,
@@ -282,7 +283,7 @@ impl SoftViewport {
         }
     }
 
-    fn outline(&mut self, selected: &[Entity]) {
+    fn outline(&mut self, selected: &[SceneId]) {
         let ids: Vec<u32> = self
             .items
             .iter()

@@ -88,7 +88,7 @@ impl PlaySession {
     pub fn end(self, world: &mut World) -> Result<(RestoreReport, Replay), EditorError> {
         let types = TypeRegistry::from_world(world);
         let report = self.snapshot.restore(world, &types).map_err(scene_error)?;
-        // Entities that came back have new ids: the replay starts from the world as it is now.
+        // Entities that came back have new ECS handles: the replay starts from the world as it is now.
         let start = Snapshot::capture(world, &types).map_err(scene_error)?;
         Ok((report, Replay::new(start, self.recorder.recording())))
     }

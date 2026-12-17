@@ -90,13 +90,13 @@ impl Module for Game {
 /// The scene's entities by role.
 #[derive(Debug, Clone, Copy)]
 pub struct Scene {
-    pub crate_box: Entity,
-    pub pillar: Entity,
+    pub crate_box: pragma_editor::core::SceneId,
+    pub pillar: pragma_editor::core::SceneId,
     #[allow(dead_code)]
-    pub lamp: Entity,
-    pub fan: Entity,
+    pub lamp: pragma_editor::core::SceneId,
+    pub fan: pragma_editor::core::SceneId,
     #[allow(dead_code)]
-    pub barrel: Entity,
+    pub barrel: pragma_editor::core::SceneId,
 }
 
 fn shape(half_extents: Vec3, color: [u8; 3]) -> Shape {
@@ -166,12 +166,19 @@ pub fn spawn(world: &mut World) -> Result<Scene, Box<dyn std::error::Error>> {
         Name::new("Spawn point"),
         Transform::from_xyz(-1.5, 0.0, 2.5),
     ))?;
+    pragma_editor::core::pragma_runtime::scene::assign_scene_ids(world)?;
+    let id = |e| {
+        world
+            .get::<pragma_editor::core::SceneId>(e)
+            .copied()
+            .ok_or("missing scene id")
+    };
     Ok(Scene {
-        crate_box,
-        pillar,
-        lamp,
-        fan,
-        barrel,
+        crate_box: id(crate_box)?,
+        pillar: id(pillar)?,
+        lamp: id(lamp)?,
+        fan: id(fan)?,
+        barrel: id(barrel)?,
     })
 }
 

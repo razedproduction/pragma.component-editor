@@ -9,6 +9,13 @@ inspector, log, stats) and tools (viewport camera, gizmos, picking), built on
 It is a **library, not the engine**. The editor program (`pragma-editor`) is assembled in
 **pragma.engine**, which owns the integration of every component (DECISIONS #1).
 
+## Scene identity
+
+Editor targets use `SceneId` (DECISIONS #20). Assign ids to raw ECS spawns with
+`pragma_runtime::scene::assign_scene_ids` before presenting them to the editor.
+See the [integration notes](docs/architecture.md)
+for the viewport and history contracts.
+
 ## Status
 
 **0.0.1: the editor shell of stage E3 (M1) is in.** Selection, commands with undo / redo,
@@ -54,3 +61,28 @@ pragma_ecs, pragma_core
 ## License
 
 [MIT](LICENSE) © 2026 razed
+
+## Import and creation
+
+**File → Import…** (Ctrl+I) accepts a path. Read the `Import(PathBuf)` event from
+the editor world after sync, before event rotation. The host resolves the path, loads the
+asset and queues the resulting scene in edit mode. Cancel or failed conversion requires
+no rollback. The editor does no asset I/O.
+
+```rust
+use pragma_editor::prelude::*;
+use pragma_editor::core::pragma_runtime::scene::SceneData;
+
+fn install_template(editor: &mut pragma_editor::Editor, scene: SceneData) {
+    editor.panels.register_template("Cube", scene);
+}
+
+fn finish_import(editor: &mut pragma_editor::Editor, scene: SceneData) {
+    editor.request(EditorRequest::Instantiate { scene, parent: None });
+}
+```
+
+**Create** lists host templates by name. Registering the same name replaces its data.
+The demo registers a Marker. Both menu creation and import completion insert a nonempty
+scene in one step. All inserted entities become selected. Undo removes the hierarchy
+and redo restores its scene ids. Pass a parent SceneId to append roots under that entity.

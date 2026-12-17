@@ -32,10 +32,12 @@
 //! let mut world = World::new();
 //! TypeRegistry::update(&mut world, |r| r.register_component::<Transform>())?;
 //! let crate_box = world.spawn_bundle((Name::new("Crate"), Transform::IDENTITY))?;
+//! pragma_editor::core::pragma_runtime::scene::assign_scene_ids(&mut world)?;
+//! let id = *world.get::<pragma_editor::core::SceneId>(crate_box).ok_or("missing id")?;
 //! let mut editor = Editor::new();
-//! editor.request(EditorRequest::Select { entity: crate_box, mode: SelectMode::Replace });
+//! editor.request(EditorRequest::Select { entity: id, mode: SelectMode::Replace });
 //! editor.request(EditorRequest::SetField {
-//!     entity: crate_box,
+//!     entity: id,
 //!     component: TRANSFORM.into(),
 //!     path: "translation".into(),
 //!     value: vec3_value(Vec3::new(1.0, 2.0, 3.0)),
@@ -62,10 +64,10 @@ pub use pragma_editor_panels as panels;
 pub mod prelude {
     pub use pragma_editor_core::{
         CameraView, CommandCx, CommandStack, EditorCamera, EditorCommand, EditorError,
-        EditorRequest, Gizmo, GizmoAxis, GizmoDelta, GizmoMode, GizmoSpace, LogBuffer, LogFilter,
-        LogLevel, NAME, Overlay, OverlayColor, OverlayLine, PickPoll, PickTicket, PlayControl,
-        PlayState, SelectMode, Selection, SetField, Snap, TRANSFORM, ViewportError, ViewportHost,
-        ViewportId, ViewportSize, ViewportTexture,
+        EditorRequest, Gizmo, GizmoAxis, GizmoDelta, GizmoMode, GizmoSpace, Import, Instantiate,
+        LogBuffer, LogFilter, LogLevel, NAME, Overlay, OverlayColor, OverlayLine, PickPoll,
+        PickTicket, PlayControl, PlayState, SceneId, SelectMode, Selection, SetField, Snap,
+        TRANSFORM, ViewportError, ViewportHost, ViewportId, ViewportSize, ViewportTexture,
     };
     pub use pragma_editor_panels::{DockNodes, PanelState};
 }
@@ -82,11 +84,12 @@ use pragma_editor_core::pragma_runtime::scene::RestoreReport;
 use pragma_editor_core::{
     AddComponent, CommandCx, CommandStack, CreateEntity, DeleteEntities, DuplicateEntities,
     EditorCamera, EditorError, EditorRequest, FlyInput, FrameStats, Gizmo, GizmoDelta, GizmoFrame,
-    GizmoMode, LogBuffer, NAME, Overlay, PickPoll, PickTicket, PlayControl, PlaySession, PlayState,
-    RemoveComponent, Reparent, Replay, SceneDocument, SelectMode, Selection, SetField,
-    StatsHistory, TRANSFORM, ViewportError, ViewportHost, ViewportId, ViewportSize,
-    ViewportTexture, describe, open_scene, quat_value, save_scene, vec3_value,
+    GizmoMode, Import, Instantiate, LogBuffer, NAME, Overlay, PickPoll, PickTicket, PlayControl,
+    PlaySession, PlayState, RemoveComponent, Reparent, Replay, SceneDocument, SelectMode,
+    Selection, SetField, StatsHistory, TRANSFORM, ViewportError, ViewportHost, ViewportId,
+    ViewportSize, ViewportTexture, describe, open_scene, quat_value, save_scene, vec3_value,
 };
+use pragma_editor_core::{SceneId, resolve};
 use pragma_editor_panels::{
     DockNodes, DragHint, DropTarget, FileInfo, PanelCx, PanelState, TimelineInfo,
 };
@@ -129,7 +132,7 @@ enum Interaction {
 /// A dragged entity: its local transform at the start and its parent's world transform.
 #[derive(Debug, Clone, Copy)]
 struct DragTarget {
-    entity: Entity,
+    entity: SceneId,
     start: Transform,
     parent: Option<Transform>,
 }
@@ -192,7 +195,7 @@ const RECORDING_FRAMES: usize = 36_000;
 /// A drag in the hierarchy: the entity pressed, where, and the drop target under the pointer.
 #[derive(Debug, Clone, Copy)]
 struct Dnd {
-    entity: Entity,
+    entity: SceneId,
     start: Vec2,
     active: bool,
     target: Option<DropTarget>,
@@ -336,9 +339,7 @@ impl Editor {
         let mut cx = CommandCx::new(world);
         match request {
             EditorRequest::Select { entity, mode } => {
-                if !cx.world.contains(entity) {
-                    return Err(pragma_editor_core::EditorError::MissingEntity(entity));
-                }
+                resolve(cx.world, entity)?;
                 self.selection.select(entity, mode);
                 let label = pragma_editor_panels::entity_label(cx.world, entity);
                 tracing::info!(
@@ -406,13 +407,28 @@ impl Editor {
             EditorRequest::Undo => {
                 self.check_editing("undo")?;
                 let label = self.history.undo_label();
+                let deleted = self
+                    .history
+                    .last_step()
+                    .and_then(|step| step.as_any().downcast_ref::<DeleteEntities>())
+                    .map(|cmd| cmd.selection().to_vec());
                 self.history.undo(&mut cx)?;
+                if let Some(ids) = deleted {
+                    self.selection.set(&ids);
+                }
                 tracing::info!(target: LOG_TARGET, "undo: {}", label.unwrap_or_default());
             }
             EditorRequest::Redo => {
                 self.check_editing("redo")?;
                 let label = self.history.redo_label();
                 self.history.redo(&mut cx)?;
+                if let Some(cmd) = self
+                    .history
+                    .last_step()
+                    .and_then(|c| c.as_any().downcast_ref::<Instantiate>())
+                {
+                    self.selection.set(&cmd.inserted());
+                }
                 tracing::info!(target: LOG_TARGET, "redo: {}", label.unwrap_or_default());
             }
             EditorRequest::Play => {
@@ -489,6 +505,22 @@ impl Editor {
                 self.check_editing("save")?;
                 self.save_to(cx.world, path)?;
             }
+            EditorRequest::Import(path) => {
+                self.check_editing("import")?;
+                cx.world.send_event(Import(path))?;
+            }
+            EditorRequest::Instantiate { scene, parent } => {
+                self.check_editing("instantiate")?;
+                self.history
+                    .execute(Box::new(Instantiate::new(scene, parent)?), &mut cx)?;
+                if let Some(cmd) = self
+                    .history
+                    .last_step()
+                    .and_then(|c| c.as_any().downcast_ref::<Instantiate>())
+                {
+                    self.selection.set(&cmd.inserted());
+                }
+            }
             EditorRequest::CreateEntity { parent } => {
                 self.check_editing("create")?;
                 self.history
@@ -551,7 +583,12 @@ impl Editor {
             }
             EditorRequest::Reparent { entity, parent } => {
                 self.check_editing("reparent")?;
-                if cx.world.get::<Parent>(entity).map(Parent::get) == parent {
+                if cx
+                    .world
+                    .get::<Parent>(resolve(cx.world, entity)?)
+                    .and_then(|p| cx.world.get::<SceneId>(p.get()).copied())
+                    == parent
+                {
                     return Ok(());
                 }
                 self.history
@@ -573,23 +610,23 @@ impl Editor {
             }
             EditorRequest::TimelineSeek(frame) => {
                 let report = self.replay_mut()?.seek(frame, cx.world)?;
-                self.remap_report(report);
+                self.after_restore(report);
             }
             EditorRequest::TimelineStep(n) => {
                 let report = self.replay_mut()?.step(n, cx.world)?;
-                self.remap_report(report);
+                self.after_restore(report);
             }
             EditorRequest::TimelinePause => self.replay_mut()?.pause(),
             EditorRequest::TimelineRewind => {
                 let report = self.replay_mut()?.rewind(cx.world)?;
-                self.remap_report(Some(report));
+                self.after_restore(Some(report));
             }
             EditorRequest::TimelineClose => {
                 if let Some(mut r) = self.replay.take()
                     && !r.at_start()
                 {
                     let report = r.rewind(cx.world)?;
-                    self.remap_report(Some(report));
+                    self.after_restore(Some(report));
                 }
             }
             _ => {}
@@ -639,6 +676,9 @@ impl Editor {
         self.history.clear();
         self.history.mark_clean();
         self.selection.clear();
+        self.picks.clear();
+        self.dnd = None;
+        self.drag.clear();
         self.replay = None;
         match path {
             Some(p) => self.document.set_path(p),
@@ -657,16 +697,14 @@ impl Editor {
         Ok(())
     }
 
-    /// Maps the selection and the history through a restore's report (entities that came back
-    /// have new ids).
-    fn remap_report(&mut self, report: Option<RestoreReport>) {
-        let Some(report) = report else { return };
+    fn after_restore(&mut self, report: Option<RestoreReport>) {
+        if report.is_none() {
+            return;
+        }
         // The world went back to the start: the app's clock holds still until frames replay.
         if self.play.state() == PlayState::Editing {
             self.play.hold_clock();
         }
-        self.selection.remap(&mut |e| report.current(e));
-        self.history.remap_entities(&mut |e| report.current(e));
     }
 
     /// Takes the snapshot and starts recording when the simulation starts from editing.
@@ -679,7 +717,7 @@ impl Editor {
             && !r.at_start()
         {
             let report = r.rewind(cx.world)?;
-            self.remap_report(Some(report));
+            self.after_restore(Some(report));
         }
         if self.history.in_group() {
             self.history.end_group()?;
@@ -699,12 +737,12 @@ impl Editor {
             let (report, replay) = session.end(cx.world)?;
             tracing::info!(
                 target: LOG_TARGET,
-                "stop: restored {} entities ({} came back with new ids, {} made in play removed), {frames} frames recorded",
+                "stop: restored {} entities ({} respawned with new ECS handles, {} made in play removed), {frames} frames recorded",
                 report.restored,
                 report.respawned.len(),
                 report.despawned
             );
-            self.remap_report(Some(report));
+            self.after_restore(Some(report));
             self.replay = (!replay.is_empty()).then_some(replay);
         }
         Ok(())
@@ -821,7 +859,7 @@ impl Editor {
     #[must_use]
     pub fn gizmo_frame(&self, world: &World) -> Option<GizmoFrame> {
         let e = self.selection.primary()?;
-        let t = world_transform(world, e)?;
+        let t = world_transform(world, resolve(world, e).ok()?)?;
         Some(GizmoFrame::new(
             &t,
             self.gizmo.space,
@@ -890,7 +928,7 @@ impl Editor {
             return;
         };
         let rows = pragma_editor_panels::visible_rows(world, &self.panels.tree);
-        let row_at = |at: Vec2| -> Option<Entity> {
+        let row_at = |at: Vec2| -> Option<SceneId> {
             if !rect.contains(at) {
                 return None;
             }
@@ -925,7 +963,10 @@ impl Editor {
                                 inside = true;
                                 break;
                             }
-                            up = world.get::<Parent>(e).map(Parent::get);
+                            up = resolve(world, e)
+                                .ok()
+                                .and_then(|h| world.get::<Parent>(h))
+                                .and_then(|p| world.get::<SceneId>(p.get()).copied());
                         }
                         (!inside).then_some(DropTarget::Entity(over))
                     } else if rect.contains(p.position) {
@@ -987,6 +1028,7 @@ impl Editor {
                     self.panels.ask_new(dirty, &mut requests);
                     self.requests = requests;
                 }
+                ('i', true, false) => self.panels.ask_import(),
                 ('o', true, _) => {
                     let path = self.document.path().map(Path::to_path_buf);
                     self.panels.ask_path(true, path.as_deref());
@@ -1153,9 +1195,10 @@ impl Editor {
             .entities()
             .iter()
             .filter_map(|&entity| {
-                let start = *world.get::<Transform>(entity)?;
+                let handle = resolve(world, entity).ok()?;
+                let start = *world.get::<Transform>(handle)?;
                 let parent = world
-                    .get::<Parent>(entity)
+                    .get::<Parent>(handle)
                     .and_then(|p| world_transform(world, p.get()));
                 Some(DragTarget {
                     entity,
@@ -1310,7 +1353,7 @@ pub fn selection_bounds(
 ) -> Option<Aabb> {
     let mut b: Option<Aabb> = None;
     for &e in selection.entities() {
-        let Some(eb) = bounds(world, e) else {
+        let Some(eb) = resolve(world, e).ok().and_then(|h| bounds(world, h)) else {
             continue;
         };
         b = Some(match b {

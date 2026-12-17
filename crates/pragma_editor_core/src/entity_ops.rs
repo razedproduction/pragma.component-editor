@@ -1,12 +1,10 @@
 //! Commands over entities and components: create, delete, duplicate, reparent, add and remove a
 //! component (DECISIONS.md #16).
 //!
-//! The ECS cannot spawn an entity under a given id, so undoing a delete (and redoing a create)
-//! brings entities back under **new** ids. Each command reports `(old, new)` pairs through
-//! [`CommandCx::remapped`](crate::CommandCx::remapped) and the history maps every step it holds
-//! through them. A deleted or duplicated subtree is kept as runtime scene data
-//! ([`SceneData`]): the same capture that saves a scene file.
+//! History stores scene ids. Only world operations need ECS handles.
 
+use crate::command::{decode_refs, encode_refs};
+use crate::resolve;
 use std::any::Any;
 use std::collections::BTreeSet;
 
@@ -115,36 +113,65 @@ fn local_keeping_world(world: &World, child: Entity, parent: Option<Entity>) -> 
     })
 }
 
-/// A captured subtree: its scene data, the live entity of each scene id, and where its top-level
-/// entities hang.
+/// Captured scene data and attachment points for the top-level entities.
 #[derive(Debug, Clone)]
 struct Subtree {
     scene: SceneData,
-    /// `(scene id, entity)` of the entities in the world, or the ids they had when last there.
-    live: Vec<(u64, Entity)>,
-    /// Whether `live` is in the world now.
-    present: bool,
-    /// `(scene id, parent, index among the parent's children)` of the top-level entities.
-    roots: Vec<(u64, Option<Entity>, usize)>,
+    links: Vec<BoundaryLinks>,
+    fresh: bool,
+    roots: Vec<(u64, Option<SceneId>, usize)>,
+}
+
+/// Entity slots in reflection traversal order. Only references across the
+/// boundary are patched, preserving other fields on the surviving owner.
+#[derive(Debug, Clone)]
+struct BoundaryLinks {
+    owner: SceneId,
+    component: String,
+    slots: Vec<(usize, SceneId)>,
+}
+
+fn id_of(w: &World, e: Entity) -> Result<SceneId, EditorError> {
+    w.get::<SceneId>(e)
+        .copied()
+        .ok_or(EditorError::MissingEntity(e))
+}
+
+// A recursive or unfamiliar shape must still be inspected. Bound the total
+// metadata walk per registration, including repeated nested fields.
+fn may_reference_entity(info: TypeInfo, budget: &mut usize) -> bool {
+    let Some(left) = budget.checked_sub(1) else {
+        return true;
+    };
+    *budget = left;
+    match info.kind() {
+        TypeKind::Primitive(kind) => matches!(kind, PrimitiveKind::Entity),
+        TypeKind::Struct { fields, .. } => {
+            fields.iter().any(|f| may_reference_entity(f.ty(), budget))
+        }
+        TypeKind::Enum { variants } => variants.iter().any(|v| {
+            v.fields()
+                .iter()
+                .any(|f| may_reference_entity(f.ty(), budget))
+        }),
+        TypeKind::List { item } => may_reference_entity(item(), budget),
+        TypeKind::Option { some } => may_reference_entity(some(), budget),
+        _ => true,
+    }
 }
 
 impl Subtree {
-    fn capture(world: &mut World, roots: &[Entity]) -> Result<Self, EditorError> {
-        for &r in roots {
-            if !world.contains(r) {
-                return Err(EditorError::MissingEntity(r));
-            }
-        }
-        let tops = top_level(world, roots);
+    fn capture(world: &mut World, ids: &[SceneId]) -> Result<Self, EditorError> {
+        let roots = ids
+            .iter()
+            .map(|&id| resolve(world, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let tops = top_level(world, &roots);
         // Scene ids on the entities map the scene's ids back to entities.
         assign_scene_ids(world).map_err(ecs)?;
         let all = with_descendants(world, &tops).map_err(ecs)?;
         let types = TypeRegistry::from_world(world);
         let captured = capture(world, &types, Capture::Entities(&all)).map_err(ecs)?;
-        let live: Vec<(u64, Entity)> = all
-            .iter()
-            .filter_map(|&e| world.get::<SceneId>(e).map(|id| (id.get(), e)))
-            .collect();
         let roots = tops
             .iter()
             .filter_map(|&t| {
@@ -154,68 +181,131 @@ impl Subtree {
                     .and_then(|p| world.get::<Children>(p))
                     .and_then(|c| c.as_slice().iter().position(|&e| e == t))
                     .unwrap_or(0);
-                Some((id, parent, index))
+                Some((
+                    id,
+                    parent.and_then(|e| world.get::<SceneId>(e).copied()),
+                    index,
+                ))
             })
             .collect();
         Ok(Self {
             scene: captured.scene,
-            live,
-            present: true,
+            links: Vec::new(),
+            fresh: false,
             roots,
         })
     }
 
-    fn entity(&self, id: u64) -> Option<Entity> {
-        self.live.iter().find(|(i, _)| *i == id).map(|(_, e)| *e)
-    }
-
-    /// The live top-level entities.
-    fn top(&self) -> Vec<Entity> {
-        if !self.present {
-            return Vec::new();
-        }
-        self.roots
+    // Runtime subset capture omits references across its boundary. Keep just the
+    // affected writable components, encoding their targets like scene data.
+    fn save_links(&mut self, w: &World) -> Result<(), EditorError> {
+        self.links.clear();
+        let types = TypeRegistry::from_world(w);
+        let candidates: BTreeSet<_> = types
             .iter()
-            .filter_map(|(id, _, _)| self.entity(*id))
-            .collect()
-    }
-
-    /// Puts the subtree into the world (new ids), under its recorded parents.
-    fn spawn(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        let types = TypeRegistry::from_world(cx.world);
-        let loaded = instantiate(cx.world, &types, &self.scene, LoadMode::Add).map_err(ecs)?;
-        for w in &loaded.warnings {
-            tracing::warn!(target: "pragma_editor", "{w}");
+            .filter(|r| {
+                r.is_component()
+                    && !r.info().is_read_only()
+                    && may_reference_entity(*r.info(), &mut 64)
+            })
+            .map(|r| r.name())
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
         }
-        let mut live = Vec::with_capacity(loaded.entities.len());
-        for &(id, new) in &loaded.entities {
-            if let Some(old) = self.entity(id) {
-                cx.remapped(old, new);
-            }
-            live.push((id, new));
-        }
-        self.live = live;
-        self.present = true;
-        for &(id, parent, index) in &self.roots {
-            let (Some(child), Some(parent)) = (self.entity(id), parent) else {
-                continue;
-            };
-            if cx.world.contains(parent) {
-                insert_child_at(cx.world, child, parent, index)?;
+        let inside: BTreeSet<_> = self.scene.entities.iter().map(|e| SceneId(e.id)).collect();
+        for e in pragma_runtime::scene::all_entities(w).map_err(ecs)? {
+            let owner = id_of(w, e)?;
+            for reg in types
+                .components_of(w, e)
+                .filter(|r| candidates.contains(r.name()))
+            {
+                let mut value = types.reflect(w, e, reg.name())?.to_value();
+                let mut slots = Vec::new();
+                let mut index = 0usize;
+                pragma_runtime::scene::map_entities(&mut value, &mut |target| {
+                    if let Some(id) = w.get::<SceneId>(target)
+                        && inside.contains(id) != inside.contains(&owner)
+                    {
+                        slots.push((index, *id));
+                    }
+                    index = index.saturating_add(1);
+                    target
+                });
+                if !slots.is_empty() {
+                    self.links.push(BoundaryLinks {
+                        owner,
+                        component: reg.name().to_owned(),
+                        slots,
+                    });
+                }
             }
         }
         Ok(())
     }
 
-    /// Removes the subtree from the world.
-    fn despawn(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        for top in self.top() {
-            if cx.world.contains(top) {
-                despawn_recursive(cx.world, top).map_err(ecs)?;
+    fn top(&self) -> Vec<SceneId> {
+        self.roots.iter().map(|r| SceneId(r.0)).collect()
+    }
+
+    fn spawn(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        let types = TypeRegistry::from_world(cx.world);
+        let mode = if self.fresh {
+            LoadMode::Fresh
+        } else {
+            LoadMode::Preserve
+        };
+        // Detect missing attachment points before adding any entities.
+        for (_, parent, _) in &self.roots {
+            if let Some(id) = parent {
+                resolve(cx.world, *id)?;
             }
         }
-        // `live` keeps the last ids: spawning again maps them to the new ones.
-        self.present = false;
+        let loaded = instantiate(cx.world, &types, &self.scene, mode).map_err(ecs)?;
+        for w in &loaded.warnings {
+            tracing::warn!(target: "pragma_editor", "{w}");
+        }
+        self.roots.sort_by_key(|r| (r.1, r.2));
+        for (id, parent, index) in &mut self.roots {
+            let child = loaded
+                .entity(*id)
+                .ok_or(EditorError::MissingSceneId(SceneId(*id)))?;
+            *id = id_of(cx.world, child)?.get();
+            if let Some(p) = parent {
+                insert_child_at(cx.world, child, resolve(cx.world, *p)?, *index)?;
+            }
+        }
+        for link in &self.links {
+            let Ok(owner) = resolve(cx.world, link.owner) else {
+                continue;
+            };
+            let Ok(component) = types.reflect(cx.world, owner, &link.component) else {
+                continue;
+            };
+            let mut value = component.to_value();
+            let mut index = 0usize;
+            let mut slots = link.slots.iter().peekable();
+            pragma_runtime::scene::map_entities(&mut value, &mut |current| {
+                let slot = index;
+                index = index.saturating_add(1);
+                if let Some(&&(_, id)) = slots.peek().filter(|entry| entry.0 == slot) {
+                    slots.next();
+                    return resolve(cx.world, id).unwrap_or(DANGLING);
+                }
+                current
+            });
+            types.insert_component(cx.world, owner, &link.component, &value)?;
+        }
+        if self.fresh {
+            self.refresh(cx.world)?;
+        }
+        Ok(())
+    }
+
+    fn despawn(&self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        for id in self.top() {
+            despawn_recursive(cx.world, resolve(cx.world, id)?).map_err(ecs)?;
+        }
         Ok(())
     }
 
@@ -227,17 +317,6 @@ impl Subtree {
         }
         *self = Self::capture(world, &tops)?;
         Ok(())
-    }
-
-    fn remap(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        for (_, e) in &mut self.live {
-            *e = map(*e);
-        }
-        for (_, p, _) in &mut self.roots {
-            if let Some(p) = p {
-                *p = map(*p);
-            }
-        }
     }
 }
 
@@ -255,30 +334,32 @@ impl Subtree {
 /// let cmd = CreateEntity::new("Crate", None);
 /// stack.execute(Box::new(cmd), &mut cx)?;
 /// stack.undo(&mut cx)?;
-/// stack.redo(&mut cx)?; // a new entity id; the history keeps track
+/// stack.redo(&mut cx)?; // same scene id
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone)]
 pub struct CreateEntity {
     name: String,
-    parent: Option<Entity>,
-    entity: Option<Entity>,
+    parent: Option<SceneId>,
+    entity: Option<SceneId>,
+    saved: Option<Subtree>,
 }
 
 impl CreateEntity {
     /// An entity called `name` under `parent`.
     #[must_use]
-    pub fn new(name: impl Into<String>, parent: Option<Entity>) -> Self {
+    pub fn new(name: impl Into<String>, parent: Option<SceneId>) -> Self {
         Self {
             name: name.into(),
             parent,
             entity: None,
+            saved: None,
         }
     }
 
     /// The entity, once created.
     #[must_use]
-    pub fn entity(&self) -> Option<Entity> {
+    pub fn entity(&self) -> Option<SceneId> {
         self.entity
     }
 }
@@ -289,39 +370,32 @@ impl EditorCommand for CreateEntity {
     }
 
     fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        if let Some(p) = self.parent
-            && !cx.world.contains(p)
-        {
-            return Err(EditorError::MissingEntity(p));
+        if let Some(tree) = &mut self.saved {
+            return tree.spawn(cx);
         }
-        let e = cx
-            .world
-            .spawn_bundle((Name::new(self.name.clone()), Transform::IDENTITY))?;
-        if let Some(p) = self.parent
-            && let Err(err) = set_parent(cx.world, e, p)
-        {
-            let _ = cx.world.despawn(e);
-            return Err(ecs(err));
+        let parent = self.parent.map(|id| resolve(cx.world, id)).transpose()?;
+        let e = pragma_runtime::scene::spawn_scene_entity(cx.world).map_err(ecs)?;
+        let initialize = |world: &mut World| -> Result<(), EditorError> {
+            world.insert(e, Name::new(self.name.clone()))?;
+            world.insert(e, Transform::IDENTITY)?;
+            if let Some(p) = parent {
+                set_parent(world, e, p).map_err(ecs)?;
+            }
+            Ok(())
+        };
+        if let Err(err) = initialize(cx.world) {
+            let _ = pragma_runtime::scene::despawn_scene_entity(cx.world, e);
+            return Err(err);
         }
-        if let Some(old) = self.entity {
-            cx.remapped(old, e);
-        }
-        self.entity = Some(e);
+        self.entity = Some(id_of(cx.world, e)?);
         Ok(())
     }
-
     fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        let e = self.entity.ok_or(EditorError::NothingTo("revert"))?;
-        if !cx.world.contains(e) {
-            return Err(EditorError::MissingEntity(e));
-        }
-        despawn_recursive(cx.world, e).map_err(ecs)?;
+        let id = self.entity.ok_or(EditorError::NothingTo("revert"))?;
+        let tree = Subtree::capture(cx.world, &[id])?;
+        tree.despawn(cx)?;
+        self.saved = Some(tree);
         Ok(())
-    }
-
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        self.entity = self.entity.map(&mut *map);
-        self.parent = self.parent.map(map);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -329,24 +403,31 @@ impl EditorCommand for CreateEntity {
     }
 }
 
-/// Deletes entities with all their descendants; undo brings them back (under new ids, see the
+/// Deletes entities with all their descendants; undo brings them back (with original ids, see the
 /// module documentation).
 #[derive(Debug, Clone)]
 pub struct DeleteEntities {
+    selected: Vec<SceneId>,
     tree: Subtree,
     label: String,
 }
 
 impl DeleteEntities {
+    /// Original selection for undo.
+    #[must_use]
+    pub fn selection(&self) -> &[SceneId] {
+        &self.selected
+    }
     /// Captures `roots` and their descendants (the world is given scene ids first).
     ///
     /// # Errors
     ///
-    /// [`EditorError::MissingEntity`] and the capture's errors.
-    pub fn new(world: &mut World, roots: &[Entity]) -> Result<Self, EditorError> {
+    /// [`EditorError::MissingSceneId`] and the capture's errors.
+    pub fn new(world: &mut World, roots: &[SceneId]) -> Result<Self, EditorError> {
         let tree = Subtree::capture(world, roots)?;
-        let n = tree.live.len();
+        let n = tree.scene.entities.len();
         Ok(Self {
+            selected: roots.to_vec(),
             label: if n == 1 {
                 "Delete entity".to_owned()
             } else {
@@ -365,6 +446,7 @@ impl EditorCommand for DeleteEntities {
     fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
         // What the entities are now (edits may have come and gone since the capture).
         self.tree.refresh(cx.world)?;
+        self.tree.save_links(cx.world)?;
         self.tree.despawn(cx)
     }
 
@@ -372,10 +454,73 @@ impl EditorCommand for DeleteEntities {
         self.tree.spawn(cx)
     }
 
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        self.tree.remap(map);
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Inserts a scene with fresh ids. Redo preserves those ids.
+#[derive(Debug, Clone)]
+pub struct Instantiate {
+    tree: Subtree,
+}
+
+impl Instantiate {
+    /// Append the roots under `parent` or to the world.
+    ///
+    /// # Errors
+    /// Rejects empty or invalid scenes before touching the world.
+    pub fn new(scene: SceneData, parent: Option<SceneId>) -> Result<Self, EditorError> {
+        scene.validate().map_err(ecs)?;
+        if scene.entities.is_empty() {
+            return Err(EditorError::NothingTo("instantiate"));
+        }
+        let children: BTreeSet<_> = scene
+            .entities
+            .iter()
+            .flat_map(|e| e.children.iter().copied())
+            .collect();
+        let roots = scene
+            .entities
+            .iter()
+            .filter(|e| !children.contains(&e.id))
+            .map(|e| (e.id, parent, usize::MAX))
+            .collect();
+        Ok(Self {
+            tree: Subtree {
+                scene,
+                roots,
+                fresh: true,
+                links: Vec::new(),
+            },
+        })
     }
 
+    /// All inserted ids after application, including descendants.
+    #[must_use]
+    pub fn inserted(&self) -> Vec<SceneId> {
+        if self.tree.fresh {
+            return Vec::new();
+        }
+        self.tree
+            .scene
+            .entities
+            .iter()
+            .map(|e| SceneId(e.id))
+            .collect()
+    }
+}
+
+impl EditorCommand for Instantiate {
+    fn label(&self) -> String {
+        "Instantiate".to_owned()
+    }
+    fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        self.tree.spawn(cx)
+    }
+    fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        self.tree.despawn(cx)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -386,6 +531,7 @@ impl EditorCommand for DeleteEntities {
 #[derive(Debug, Clone)]
 pub struct DuplicateEntities {
     tree: Subtree,
+    present: bool,
 }
 
 impl DuplicateEntities {
@@ -393,13 +539,22 @@ impl DuplicateEntities {
     ///
     /// # Errors
     ///
-    /// [`EditorError::MissingEntity`] and the capture's errors.
-    pub fn new(world: &mut World, roots: &[Entity]) -> Result<Self, EditorError> {
+    /// [`EditorError::MissingSceneId`] and the capture's errors.
+    pub fn new(world: &mut World, roots: &[SceneId]) -> Result<Self, EditorError> {
         let mut tree = Subtree::capture(world, roots)?;
         // The copies start where the originals are: the template's entities are not live.
         let top_ids: Vec<u64> = tree.roots.iter().map(|r| r.0).collect();
-        for (_, _, index) in &mut tree.roots {
-            *index = index.saturating_add(1);
+        // Earlier copies shift each subsequent sibling one slot to the right.
+        tree.roots.sort_by_key(|r| (r.1, r.2));
+        let mut previous = None;
+        let mut offset = 0usize;
+        for (_, parent, index) in &mut tree.roots {
+            if *parent != previous {
+                offset = 0;
+                previous = *parent;
+            }
+            offset = offset.saturating_add(1);
+            *index = index.saturating_add(offset);
         }
         for e in &mut tree.scene.entities {
             if top_ids.contains(&e.id) {
@@ -412,14 +567,19 @@ impl DuplicateEntities {
                 }
             }
         }
-        tree.live.clear();
-        tree.present = false;
-        Ok(Self { tree })
+        tree.fresh = true;
+        Ok(Self {
+            tree,
+            present: false,
+        })
     }
 
     /// The top-level copies, once made.
     #[must_use]
-    pub fn copies(&self) -> Vec<Entity> {
+    pub fn copies(&self) -> Vec<SceneId> {
+        if !self.present {
+            return Vec::new();
+        }
         self.tree.top()
     }
 }
@@ -434,15 +594,15 @@ impl EditorCommand for DuplicateEntities {
     }
 
     fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        self.tree.spawn(cx)
+        self.tree.spawn(cx)?;
+        self.present = true;
+        Ok(())
     }
 
     fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        self.tree.despawn(cx)
-    }
-
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        self.tree.remap(map);
+        self.tree.despawn(cx)?;
+        self.present = false;
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -457,17 +617,17 @@ impl EditorCommand for DuplicateEntities {
 /// transform back.
 #[derive(Debug, Clone)]
 pub struct Reparent {
-    entity: Entity,
-    parent: Option<Entity>,
+    entity: SceneId,
+    parent: Option<SceneId>,
     index: Option<usize>,
-    old: Option<(Option<Entity>, usize, Option<Transform>)>,
+    old: Option<(Option<SceneId>, usize, Option<Transform>)>,
 }
 
 impl Reparent {
     /// Moves `entity` under `parent` (`None`: a root), at the end of its children, or at
     /// `index` when given.
     #[must_use]
-    pub fn new(entity: Entity, parent: Option<Entity>, index: Option<usize>) -> Self {
+    pub fn new(entity: SceneId, parent: Option<SceneId>, index: Option<usize>) -> Self {
         Self {
             entity,
             parent,
@@ -484,60 +644,49 @@ impl EditorCommand for Reparent {
 
     fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
         let w = &mut *cx.world;
-        if !w.contains(self.entity) {
-            return Err(EditorError::MissingEntity(self.entity));
-        }
-        let old_local = w.get::<Transform>(self.entity).copied();
-        let kept = local_keeping_world(w, self.entity, self.parent);
-        let old_parent = w.get::<Parent>(self.entity).map(Parent::get);
+        let entity = resolve(w, self.entity)?;
+        let parent = self.parent.map(|id| resolve(w, id)).transpose()?;
+        let old_local = w.get::<Transform>(entity).copied();
+        let kept = local_keeping_world(w, entity, parent);
+        let old_parent = w.get::<Parent>(entity).map(Parent::get);
+        let old_parent_id = old_parent.map(|e| id_of(w, e)).transpose()?;
         let old_index = old_parent
             .and_then(|p| w.get::<Children>(p))
-            .and_then(|c| c.as_slice().iter().position(|&e| e == self.entity))
+            .and_then(|c| c.as_slice().iter().position(|&e| e == entity))
             .unwrap_or(0);
-        match self.parent {
+        match parent {
             Some(p) => {
-                if !w.contains(p) {
-                    return Err(EditorError::MissingEntity(p));
-                }
-                // Validates the move (a cycle, the depth limit) before anything is changed.
-                set_parent(w, self.entity, p).map_err(ecs)?;
+                set_parent(w, entity, p).map_err(ecs)?;
                 if let Some(i) = self.index {
-                    insert_child_at(w, self.entity, p, i)?;
+                    insert_child_at(w, entity, p, i)?;
                 }
             }
-            None => remove_parent(w, self.entity).map_err(ecs)?,
+            None => remove_parent(w, entity).map_err(ecs)?,
         }
         if let Some(t) = kept
-            && let Some(slot) = w.get_mut::<Transform>(self.entity)
+            && let Some(slot) = w.get_mut::<Transform>(entity)
         {
             *slot = t;
         }
         if self.old.is_none() {
-            self.old = Some((old_parent, old_index, old_local));
+            self.old = Some((old_parent_id, old_index, old_local));
         }
         Ok(())
     }
 
     fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        let entity = resolve(cx.world, self.entity)?;
         let (parent, index, local) = self.old.ok_or(EditorError::NothingTo("revert"))?;
         match parent {
-            Some(p) => insert_child_at(cx.world, self.entity, p, index)?,
-            None => remove_parent(cx.world, self.entity).map_err(ecs)?,
+            Some(p) => insert_child_at(cx.world, entity, resolve(cx.world, p)?, index)?,
+            None => remove_parent(cx.world, entity).map_err(ecs)?,
         }
         if let Some(t) = local
-            && let Some(slot) = cx.world.get_mut::<Transform>(self.entity)
+            && let Some(slot) = cx.world.get_mut::<Transform>(entity)
         {
             *slot = t;
         }
         Ok(())
-    }
-
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        self.entity = map(self.entity);
-        self.parent = self.parent.map(&mut *map);
-        if let Some((Some(p), _, _)) = &mut self.old {
-            *p = map(*p);
-        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -671,19 +820,21 @@ pub fn removable_components(world: &World, entity: Entity) -> Vec<String> {
 /// Adds a component with its default value (or a given one).
 #[derive(Debug, Clone)]
 pub struct AddComponent {
-    entity: Entity,
+    entity: SceneId,
     component: String,
     value: Option<Value>,
+    encoded: bool,
 }
 
 impl AddComponent {
     /// Adds `component` (a stable name) to `entity`, with `value` or the type's default.
     #[must_use]
-    pub fn new(entity: Entity, component: impl Into<String>, value: Option<Value>) -> Self {
+    pub fn new(entity: SceneId, component: impl Into<String>, value: Option<Value>) -> Self {
         Self {
             entity,
             component: component.into(),
             value,
+            encoded: false,
         }
     }
 }
@@ -694,9 +845,7 @@ impl EditorCommand for AddComponent {
     }
 
     fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
-        if !cx.world.contains(self.entity) {
-            return Err(EditorError::MissingEntity(self.entity));
-        }
+        let entity = resolve(cx.world, self.entity)?;
         let types = TypeRegistry::from_world(cx.world);
         let registration = types
             .get(&self.component)
@@ -704,12 +853,12 @@ impl EditorCommand for AddComponent {
             .ok_or_else(|| {
                 EditorError::Reflect(format!("unknown component `{}`", self.component))
             })?;
-        let value = self
+        let mut value = self
             .value
             .clone()
             .unwrap_or_else(|| default_value(*registration.info()));
         if types
-            .components_of(cx.world, self.entity)
+            .components_of(cx.world, entity)
             .any(|r| r.name() == self.component)
         {
             return Err(EditorError::Reflect(format!(
@@ -717,22 +866,21 @@ impl EditorCommand for AddComponent {
                 self.component
             )));
         }
-        types.insert_component(cx.world, self.entity, &self.component, &value)?;
+        if self.encoded {
+            value = decode_refs(cx.world, &value);
+        }
+        types.insert_component(cx.world, entity, &self.component, &value)?;
+        encode_refs(cx.world, &mut value);
+        self.encoded = true;
         self.value = Some(value);
         Ok(())
     }
 
     fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        let entity = resolve(cx.world, self.entity)?;
         let types = TypeRegistry::from_world(cx.world);
-        types.remove_component(cx.world, self.entity, &self.component)?;
+        types.remove_component(cx.world, entity, &self.component)?;
         Ok(())
-    }
-
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        self.entity = map(self.entity);
-        if let Some(v) = &mut self.value {
-            pragma_runtime::scene::map_entities(v, map);
-        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -743,7 +891,7 @@ impl EditorCommand for AddComponent {
 /// Removes a component; undo puts its value back.
 #[derive(Debug, Clone)]
 pub struct RemoveComponent {
-    entity: Entity,
+    entity: SceneId,
     component: String,
     old: Option<Value>,
 }
@@ -751,7 +899,7 @@ pub struct RemoveComponent {
 impl RemoveComponent {
     /// Removes `component` (a stable name) from `entity`.
     #[must_use]
-    pub fn new(entity: Entity, component: impl Into<String>) -> Self {
+    pub fn new(entity: SceneId, component: impl Into<String>) -> Self {
         Self {
             entity,
             component: component.into(),
@@ -766,9 +914,11 @@ impl EditorCommand for RemoveComponent {
     }
 
     fn apply(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
+        let entity = resolve(cx.world, self.entity)?;
         let types = TypeRegistry::from_world(cx.world);
-        match types.remove_component(cx.world, self.entity, &self.component)? {
-            Some(v) => {
+        match types.remove_component(cx.world, entity, &self.component)? {
+            Some(mut v) => {
+                encode_refs(cx.world, &mut v);
                 self.old = Some(v);
                 Ok(())
             }
@@ -781,16 +931,15 @@ impl EditorCommand for RemoveComponent {
 
     fn revert(&mut self, cx: &mut CommandCx<'_>) -> Result<(), EditorError> {
         let old = self.old.as_ref().ok_or(EditorError::NothingTo("revert"))?;
+        let entity = resolve(cx.world, self.entity)?;
         let types = TypeRegistry::from_world(cx.world);
-        types.insert_component(cx.world, self.entity, &self.component, old)?;
+        types.insert_component(
+            cx.world,
+            entity,
+            &self.component,
+            &decode_refs(cx.world, old),
+        )?;
         Ok(())
-    }
-
-    fn remap_entities(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        self.entity = map(self.entity);
-        if let Some(v) = &mut self.old {
-            pragma_runtime::scene::map_entities(v, map);
-        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -830,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_undo_restores_subtree_order_and_remaps_history() {
+    fn delete_undo_restores_subtree_order_and_preserves_history() {
         let mut w = world();
         let root = w
             .spawn_bundle((Name::new("Root"), Transform::IDENTITY))
@@ -851,12 +1000,18 @@ mod tests {
             set_parent(&mut w, e, root).unwrap();
         }
         set_parent(&mut w, b1, b).unwrap();
+        assign_scene_ids(&mut w).unwrap();
         let mut stack = CommandStack::default();
         // An earlier step that holds `b1`.
-        let rename = crate::SetField::new(b1, crate::NAME, "", Value::String("Child".into()));
+        let rename = crate::SetField::new(
+            id_of(&w, b1).unwrap(),
+            crate::NAME,
+            "",
+            Value::String("Child".into()),
+        );
         let mut cx = CommandCx::new(&mut w);
         stack.execute(Box::new(rename), &mut cx).unwrap();
-        let del = DeleteEntities::new(cx.world, &[b]).unwrap();
+        let del = DeleteEntities::new(cx.world, &[id_of(cx.world, b).unwrap()]).unwrap();
         stack.execute(Box::new(del), &mut cx).unwrap();
         assert!(!cx.world.contains(b) && !cx.world.contains(b1));
         assert_eq!(kids(cx.world, root), [a, c]);
@@ -893,18 +1048,31 @@ mod tests {
         set_parent(&mut w, a, root).unwrap();
         set_parent(&mut w, z, root).unwrap();
         set_parent(&mut w, a1, a).unwrap();
+        assign_scene_ids(&mut w).unwrap();
         let mut stack = CommandStack::default();
         let mut cx = CommandCx::new(&mut w);
-        let dup = DuplicateEntities::new(cx.world, &[a]).unwrap();
+        let dup = DuplicateEntities::new(cx.world, &[id_of(cx.world, a).unwrap()]).unwrap();
         stack.execute(Box::new(dup), &mut cx).unwrap();
         let order = kids(cx.world, root);
         assert_eq!(names(cx.world, &order), ["A", "A (copy)", "Z"]);
         let copy = order[1];
+        let copy_id = id_of(cx.world, copy).unwrap();
+        assert_ne!(copy_id, id_of(cx.world, a).unwrap());
         assert_eq!(names(cx.world, &kids(cx.world, copy)), ["A1"]);
         stack.undo(&mut cx).unwrap();
         assert_eq!(names(cx.world, &kids(cx.world, root)), ["A", "Z"]);
         stack.redo(&mut cx).unwrap();
         assert_eq!(kids(cx.world, root).len(), 3);
+        assert_eq!(resolve(cx.world, copy_id).unwrap(), kids(cx.world, root)[1]);
+        stack.undo(&mut cx).unwrap();
+        let ids = [z, a].map(|e| id_of(cx.world, e).unwrap());
+        let dup = DuplicateEntities::new(cx.world, &ids).unwrap();
+        assert!(dup.copies().is_empty());
+        stack.execute(Box::new(dup), &mut cx).unwrap();
+        assert_eq!(
+            names(cx.world, &kids(cx.world, root)),
+            ["A", "A (copy)", "Z", "Z (copy)"]
+        );
     }
 
     #[test]
@@ -925,17 +1093,35 @@ mod tests {
                 e
             })
             .collect();
+        assign_scene_ids(&mut w).unwrap();
         let mut stack = CommandStack::default();
         let mut cx = CommandCx::new(&mut w);
         stack
-            .execute(Box::new(Reparent::new(kid_list[1], Some(q), None)), &mut cx)
+            .execute(
+                Box::new(Reparent::new(
+                    id_of(cx.world, kid_list[1]).unwrap(),
+                    Some(id_of(cx.world, q).unwrap()),
+                    None,
+                )),
+                &mut cx,
+            )
             .unwrap();
         assert_eq!(kids(cx.world, p), [kid_list[0], kid_list[2]]);
         stack.undo(&mut cx).unwrap();
         assert_eq!(kids(cx.world, p), kid_list);
+        stack.redo(&mut cx).unwrap();
+        assert_eq!(kids(cx.world, q), [kid_list[1]]);
+        stack.undo(&mut cx).unwrap();
         assert!(
             stack
-                .execute(Box::new(Reparent::new(p, Some(kid_list[0]), None)), &mut cx)
+                .execute(
+                    Box::new(Reparent::new(
+                        id_of(cx.world, p).unwrap(),
+                        Some(id_of(cx.world, kid_list[0]).unwrap()),
+                        None
+                    )),
+                    &mut cx
+                )
                 .is_err()
         );
         assert_eq!(stack.undo_len(), 0);
@@ -958,10 +1144,18 @@ mod tests {
             .spawn_bundle((Name::new("C"), Transform::from_xyz(2.0, 1.0, 0.0)))
             .unwrap();
         let before = world_of(&w, c).unwrap();
+        assign_scene_ids(&mut w).unwrap();
         let mut stack = CommandStack::default();
         let mut cx = CommandCx::new(&mut w);
         stack
-            .execute(Box::new(Reparent::new(c, Some(p), None)), &mut cx)
+            .execute(
+                Box::new(Reparent::new(
+                    id_of(cx.world, c).unwrap(),
+                    Some(id_of(cx.world, p).unwrap()),
+                    None,
+                )),
+                &mut cx,
+            )
             .unwrap();
         let after = world_of(cx.world, c).unwrap();
         assert!((after.translation - before.translation).length() < 1e-4);
@@ -977,6 +1171,7 @@ mod tests {
     #[test]
     fn create_add_and_remove_component_round_trip() {
         let mut w = world();
+        assign_scene_ids(&mut w).unwrap();
         let mut stack = CommandStack::default();
         let mut cx = CommandCx::new(&mut w);
         stack
@@ -984,14 +1179,25 @@ mod tests {
             .unwrap();
         let mut q = pragma_ecs::Query::<Entity>::new().unwrap();
         let e = q.iter(cx.world).unwrap().next().unwrap();
+        let created = id_of(cx.world, e).unwrap();
         assert!(addable_components(cx.world, e).is_empty());
         stack
-            .execute(Box::new(RemoveComponent::new(e, crate::TRANSFORM)), &mut cx)
+            .execute(
+                Box::new(RemoveComponent::new(
+                    id_of(cx.world, e).unwrap(),
+                    crate::TRANSFORM,
+                )),
+                &mut cx,
+            )
             .unwrap();
         assert_eq!(addable_components(cx.world, e), [crate::TRANSFORM]);
         stack
             .execute(
-                Box::new(AddComponent::new(e, crate::TRANSFORM, None)),
+                Box::new(AddComponent::new(
+                    id_of(cx.world, e).unwrap(),
+                    crate::TRANSFORM,
+                    None,
+                )),
                 &mut cx,
             )
             .unwrap();
@@ -1008,5 +1214,6 @@ mod tests {
         assert!(!cx.world.contains(e));
         stack.redo(&mut cx).unwrap();
         assert_eq!(q.iter(cx.world).unwrap().count(), 1);
+        assert_ne!(resolve(cx.world, created).unwrap(), e);
     }
 }

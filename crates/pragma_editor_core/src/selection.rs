@@ -1,6 +1,7 @@
 //! The selection: one or many entities, with a primary one, and change notifications.
 
-use pragma_ecs::{Entity, World};
+use pragma_ecs::World;
+use pragma_runtime::scene::SceneId;
 
 /// How a click changes the selection.
 ///
@@ -28,18 +29,20 @@ pub enum SelectMode {
 ///
 /// let mut world = World::new();
 /// let e = world.spawn()?;
+/// pragma_editor_core::pragma_runtime::scene::assign_scene_ids(&mut world)?;
+/// let e = *world.get::<pragma_editor_core::SceneId>(e).ok_or("missing id")?;
 /// let mut selection = Selection::new();
 /// selection.select(e, SelectMode::Replace);
 /// assert_eq!(selection.take_changes(), vec![SelectionChange::Selected(e)]);
-/// # Ok::<(), pragma_ecs::EcsError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SelectionChange {
     /// An entity joined the selection.
-    Selected(Entity),
+    Selected(SceneId),
     /// An entity left it.
-    Deselected(Entity),
+    Deselected(SceneId),
 }
 
 /// The selected entities, in selection order; the last one is the **primary** (the gizmo and the
@@ -54,6 +57,9 @@ pub enum SelectionChange {
 ///
 /// let mut world = World::new();
 /// let (a, b) = (world.spawn()?, world.spawn()?);
+/// pragma_editor_core::pragma_runtime::scene::assign_scene_ids(&mut world)?;
+/// let a = *world.get::<pragma_editor_core::SceneId>(a).ok_or("missing id")?;
+/// let b = *world.get::<pragma_editor_core::SceneId>(b).ok_or("missing id")?;
 /// let mut s = Selection::new();
 /// s.select(a, SelectMode::Replace);
 /// s.select(b, SelectMode::Add);
@@ -61,11 +67,11 @@ pub enum SelectionChange {
 /// assert_eq!(s.primary(), Some(b));
 /// s.select(a, SelectMode::Toggle);
 /// assert_eq!(s.entities(), &[b]);
-/// # Ok::<(), pragma_ecs::EcsError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
-    entities: Vec<Entity>,
+    entities: Vec<SceneId>,
     changes: Vec<SelectionChange>,
     generation: u64,
 }
@@ -79,19 +85,19 @@ impl Selection {
 
     /// The selected entities in selection order.
     #[must_use]
-    pub fn entities(&self) -> &[Entity] {
+    pub fn entities(&self) -> &[SceneId] {
         &self.entities
     }
 
     /// The primary entity: the last selected.
     #[must_use]
-    pub fn primary(&self) -> Option<Entity> {
+    pub fn primary(&self) -> Option<SceneId> {
         self.entities.last().copied()
     }
 
     /// Whether `entity` is selected.
     #[must_use]
-    pub fn contains(&self, entity: Entity) -> bool {
+    pub fn contains(&self, entity: SceneId) -> bool {
         self.entities.contains(&entity)
     }
 
@@ -117,7 +123,7 @@ impl Selection {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    fn remove_at(&mut self, entity: Entity) -> bool {
+    fn remove_at(&mut self, entity: SceneId) -> bool {
         let before = self.entities.len();
         self.entities.retain(|e| *e != entity);
         let removed = self.entities.len() != before;
@@ -128,7 +134,7 @@ impl Selection {
     }
 
     /// Selects `entity` by `mode`.
-    pub fn select(&mut self, entity: Entity, mode: SelectMode) {
+    pub fn select(&mut self, entity: SceneId, mode: SelectMode) {
         match mode {
             SelectMode::Replace => {
                 if self.entities == [entity] {
@@ -165,7 +171,7 @@ impl Selection {
     }
 
     /// Selects exactly `entities` (a box selection, an undo of a selection), in order.
-    pub fn set(&mut self, entities: &[Entity]) {
+    pub fn set(&mut self, entities: &[SceneId]) {
         if self.entities == entities {
             return;
         }
@@ -186,15 +192,8 @@ impl Selection {
         self.bump();
     }
 
-    /// Maps every selected entity through `map` (entities respawned under new ids after a
-    /// restore or an undo).
-    pub fn remap(&mut self, map: &mut dyn FnMut(Entity) -> Entity) {
-        let mapped: Vec<Entity> = self.entities.iter().map(|&e| map(e)).collect();
-        self.set(&mapped);
-    }
-
     /// Removes `entity` from the selection.
-    pub fn deselect(&mut self, entity: Entity) {
+    pub fn deselect(&mut self, entity: SceneId) {
         if self.remove_at(entity) {
             self.bump();
         }
@@ -213,11 +212,11 @@ impl Selection {
 
     /// Drops entities the world no longer has (after an undo of a spawn, a despawn by a system).
     pub fn retain_alive(&mut self, world: &World) {
-        let dead: Vec<Entity> = self
+        let dead: Vec<SceneId> = self
             .entities
             .iter()
             .copied()
-            .filter(|e| !world.contains(*e))
+            .filter(|e| crate::resolve(world, *e).is_err())
             .collect();
         for e in dead {
             self.deselect(e);
@@ -234,9 +233,11 @@ impl Selection {
 mod tests {
     use super::*;
 
-    fn three() -> (World, [Entity; 3]) {
+    fn three() -> (World, [SceneId; 3]) {
         let mut w = World::new();
         let es = [w.spawn().unwrap(), w.spawn().unwrap(), w.spawn().unwrap()];
+        pragma_runtime::scene::assign_scene_ids(&mut w).unwrap();
+        let es = es.map(|e| *w.get::<SceneId>(e).unwrap());
         (w, es)
     }
 
@@ -278,7 +279,7 @@ mod tests {
         let (mut w, [a, b, _]) = three();
         let mut s = Selection::new();
         s.set(&[a, b]);
-        w.despawn(a).unwrap();
+        w.despawn(crate::resolve(&w, a).unwrap()).unwrap();
         s.retain_alive(&w);
         assert_eq!(s.entities(), &[b]);
     }

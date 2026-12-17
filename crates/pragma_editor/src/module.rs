@@ -30,6 +30,8 @@ pub struct EditorResource(pub Editor);
 ///     .module(EditorModule::default())?
 ///     .build()?;
 /// let e = app.world_mut().spawn_bundle((Name::new("Crate"), Transform::IDENTITY))?;
+/// pragma_editor::core::pragma_runtime::scene::assign_scene_ids(app.world_mut())?;
+/// let e = *app.world().get::<pragma_editor::core::SceneId>(e).ok_or("missing id")?;
 /// if let Some(r) = app.world_mut().resource_mut::<EditorResource>() {
 ///     r.0.request(EditorRequest::Select { entity: e, mode: SelectMode::Replace });
 /// }

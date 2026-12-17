@@ -24,13 +24,11 @@ pragma_ecs = "1.1.0"
 # Unpublished siblings: git dependencies pinned to a commit (`rev`) and allowed in `deny.toml`
 # `[sources] allow-git` (DECISIONS.md #7).
 #
-# The runtime 0.3.0 (slice E3): App, modules, ControlEvent, RuntimeReport, transforms, and the
-# type registry with field access (runtime DECISIONS #50): the merge of runtime PR #6
-# (DECISIONS.md #13).
-pragma_runtime = { git = "https://github.com/razedproduction/pragma.component-runtime", rev = "077aec1986ed70d6571d72c4e938af97f5f1f15c", version = "=0.4.0", default-features = false, features = ["transform", "scene"] }
+# Runtime 0.4.0, PR #8: stable scene IDs and snapshot restore (runtime decision #53).
+pragma_runtime = { git = "https://github.com/razedproduction/pragma.component-runtime", rev = "1b720d15eaf66455ca33955efe9bd5bbe4a84476", version = "=0.4.0", default-features = false, features = ["transform", "scene"] }
 # Development only: the derive macro's expansion names this crate (the test component of the
 # `session` tests); the same revision as `pragma_runtime`.
-pragma_runtime_reflect = { git = "https://github.com/razedproduction/pragma.component-runtime", rev = "077aec1986ed70d6571d72c4e938af97f5f1f15c", version = "=0.4.0" }
+pragma_runtime_reflect = { git = "https://github.com/razedproduction/pragma.component-runtime", rev = "1b720d15eaf66455ca33955efe9bd5bbe4a84476", version = "=0.4.0" }
 # The math of the ecosystem: Vec3, Quat, Mat4, Ray, Aabb, Plane (one revision in the whole tree,
 # the one the runtime pins).
 pragma_math = { git = "https://github.com/razedproduction/pragma.component-math", rev = "e0c633d022cf67d50edce38ee363773b3187c8c0", version = "0.3.0" }

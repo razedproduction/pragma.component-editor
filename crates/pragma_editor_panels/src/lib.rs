@@ -24,13 +24,14 @@ use std::path::PathBuf;
 
 pub use inspect::{FieldWrite, InspectorModel, inspect_entity, pretty, split_path};
 
-use pragma_editor_core::pragma_ecs::{Entity, Query, With, Without, World};
+use pragma_editor_core::pragma_ecs::{Query, With, Without, World};
 use pragma_editor_core::pragma_runtime::prelude::{Children, Name, Parent, Transform};
 use pragma_editor_core::pragma_runtime::reflect::TypeRegistry;
 use pragma_editor_core::{
     CommandStack, EditorRequest, Gizmo, GizmoMode, LogBuffer, LogFilter, LogLevel, PlayState,
     SelectMode, Selection, StatsHistory, addable_components, removable_components,
 };
+use pragma_editor_core::{SceneId, resolve};
 use pragma_ui::core::geometry::Rect;
 use pragma_ui::core::id::NodeId;
 use pragma_ui::core::texture::ExternalTexture;
@@ -117,7 +118,7 @@ pub struct FileInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropTarget {
     /// As a child of this entity.
-    Entity(Entity),
+    Entity(SceneId),
     /// At the top level.
     Root,
 }
@@ -126,7 +127,7 @@ pub enum DropTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DragHint {
     /// The dragged entity.
-    pub entity: Entity,
+    pub entity: SceneId,
     /// The drop target under the pointer, if it is a valid one.
     pub target: Option<DropTarget>,
 }
@@ -140,16 +141,27 @@ pub struct TimelineInfo {
     pub replay: Option<(usize, usize, usize)>,
 }
 
+/// Purpose of the path strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathMode {
+    /// Replace the scene.
+    Open,
+    /// Write the current scene.
+    SaveAs,
+    /// Forward a path to the host.
+    Import,
+}
+
 /// What the dialog strip under the toolbar asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Dialog {
     /// No dialog.
     #[default]
     None,
-    /// A path to type: open a scene, or save as.
+    /// A path to type: open, import or save as.
     Path {
         /// What the path is for.
-        open: bool,
+        mode: PathMode,
         /// The text of the field.
         text: String,
     },
@@ -218,7 +230,7 @@ impl PanelCx<'_> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InspectorState {
     open: bool,
-    entity: Option<Entity>,
+    entity: Option<SceneId>,
     errors: Vec<(PropertyPath, String)>,
     name: String,
     renaming: bool,
@@ -267,6 +279,8 @@ pub fn property_path(component: &str, path: &str) -> PropertyPath {
 /// The panels' own state: the dock layout, the hierarchy's expansion, the log's filter.
 #[derive(Debug, Clone)]
 pub struct PanelState {
+    templates:
+        std::collections::BTreeMap<String, pragma_editor_core::pragma_runtime::scene::SceneData>,
     /// The docks.
     pub layout: DockLayout,
     /// The hierarchy's expanded items.
@@ -288,10 +302,34 @@ pub struct PanelState {
 }
 
 impl PanelState {
+    /// Add or replace a named Create menu entry. Templates are cloned only on click.
+    pub fn register_template(
+        &mut self,
+        name: impl Into<String>,
+        scene: pragma_editor_core::pragma_runtime::scene::SceneData,
+    ) {
+        self.templates.insert(name.into(), scene);
+    }
+
+    /// Prompt for an asset path without changing the open document.
+    pub fn ask_import(&mut self) {
+        self.dialog = Dialog::Path {
+            mode: PathMode::Import,
+            text: String::new(),
+        };
+    }
+
     /// Opens the strip that asks for a scene file to open (`open`) or to save to.
     pub fn ask_path(&mut self, open: bool, current: Option<&std::path::Path>) {
         let text = current.map_or_else(|| "scene.scene".to_owned(), |p| p.display().to_string());
-        self.dialog = Dialog::Path { open, text };
+        self.dialog = Dialog::Path {
+            mode: if open {
+                PathMode::Open
+            } else {
+                PathMode::SaveAs
+            },
+            text,
+        };
     }
 
     /// Asks for a new scene, with the unsaved-changes warning when `dirty`.
@@ -315,6 +353,7 @@ impl PanelState {
 impl Default for PanelState {
     fn default() -> Self {
         Self {
+            templates: Default::default(),
             layout: default_layout(),
             tree: TreeState::new(),
             seen: BTreeSet::new(),
@@ -339,6 +378,7 @@ impl Default for PanelState {
 /// let mut world = World::new();
 /// let root = world.spawn_bundle((Name::new("Root"), Transform::IDENTITY))?;
 /// let child = world.spawn_bundle((Name::new("Child"), Transform::IDENTITY))?;
+/// pragma_editor_core::pragma_runtime::scene::assign_scene_ids(&mut world)?;
 /// set_parent(&mut world, child, root)?;
 /// let rows = hierarchy_rows(&world);
 /// assert_eq!(rows.iter().map(|r| (r.label.as_str(), r.depth)).collect::<Vec<_>>(),
@@ -349,47 +389,56 @@ impl Default for PanelState {
 #[non_exhaustive]
 pub struct HierarchyRow {
     /// The entity.
-    pub entity: Entity,
+    pub entity: SceneId,
     /// 0 for roots.
     pub depth: usize,
-    /// Its `Name`, or `Entity <index>v<generation>`.
+    /// Its `Name`, or `Entity <scene id>`.
     pub label: String,
     /// Its child count.
     pub children: usize,
 }
 
-/// The label of an entity: its `Name` or `Entity <index>v<generation>`.
+/// The label of an entity: its `Name` or `Entity <scene id>`.
 #[must_use]
-pub fn entity_label(world: &World, entity: Entity) -> String {
-    world.get::<Name>(entity).map_or_else(
-        || format!("Entity {}v{}", entity.index(), entity.generation()),
-        |n| n.as_str().to_owned(),
-    )
+pub fn entity_label(world: &World, entity: SceneId) -> String {
+    resolve(world, entity)
+        .ok()
+        .and_then(|e| world.get::<Name>(e))
+        .map_or_else(
+            || format!("Entity {}", entity.get()),
+            |n| n.as_str().to_owned(),
+        )
 }
 
 /// The roots of the hierarchy: entities with a `Transform` or a `Name` and no `Parent`, in
 /// entity order.
 #[must_use]
-pub fn hierarchy_roots(world: &World) -> Vec<Entity> {
-    let mut roots: Vec<Entity> = Vec::new();
-    if let Ok(mut q) = Query::<Entity, (With<Transform>, Without<Parent>)>::new()
+pub fn hierarchy_roots(world: &World) -> Vec<SceneId> {
+    let mut roots: Vec<SceneId> = Vec::new();
+    if let Ok(mut q) = Query::<&SceneId, (With<Transform>, Without<Parent>)>::new()
         && let Ok(it) = q.iter(world)
     {
-        roots.extend(it);
+        roots.extend(it.copied());
     }
-    if let Ok(mut q) = Query::<Entity, (With<Name>, Without<Transform>, Without<Parent>)>::new()
+    if let Ok(mut q) = Query::<&SceneId, (With<Name>, Without<Transform>, Without<Parent>)>::new()
         && let Ok(it) = q.iter(world)
     {
-        roots.extend(it);
+        roots.extend(it.copied());
     }
     roots.sort_unstable();
     roots
 }
 
-fn children_of(world: &World, e: Entity) -> Vec<Entity> {
-    world
-        .get::<Children>(e)
-        .map(|c| c.as_slice().to_vec())
+fn children_of(world: &World, e: SceneId) -> Vec<SceneId> {
+    resolve(world, e)
+        .ok()
+        .and_then(|e| world.get::<Children>(e))
+        .map(|c| {
+            c.as_slice()
+                .iter()
+                .filter_map(|&e| world.get::<SceneId>(e).copied())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -402,12 +451,12 @@ pub fn hierarchy_rows(world: &World) -> Vec<HierarchyRow> {
 /// The rows the hierarchy tree shows: depth first, the children of expanded items only.
 #[must_use]
 pub fn visible_rows(world: &World, tree: &TreeState) -> Vec<HierarchyRow> {
-    rows_where(world, &|e| tree.is_expanded(TreeItem(e.to_bits())))
+    rows_where(world, &|e| tree.is_expanded(TreeItem(e.get())))
 }
 
-fn rows_where(world: &World, expanded: &dyn Fn(Entity) -> bool) -> Vec<HierarchyRow> {
+fn rows_where(world: &World, expanded: &dyn Fn(SceneId) -> bool) -> Vec<HierarchyRow> {
     let mut rows = Vec::new();
-    let mut stack: Vec<(Entity, usize)> = hierarchy_roots(world)
+    let mut stack: Vec<(SceneId, usize)> = hierarchy_roots(world)
         .into_iter()
         .rev()
         .map(|e| (e, 0))
@@ -433,7 +482,7 @@ fn rows_where(world: &World, expanded: &dyn Fn(Entity) -> bool) -> Vec<Hierarchy
     rows
 }
 
-/// The world as a tree model: items are `Entity::to_bits`.
+/// The world as a tree model: items are `SceneId::get`.
 struct WorldTree<'a> {
     world: &'a World,
 }
@@ -443,26 +492,27 @@ impl TreeModel for WorldTree<'_> {
         out.extend(
             hierarchy_roots(self.world)
                 .into_iter()
-                .map(|e| TreeItem(e.to_bits())),
+                .map(|e| TreeItem(e.get())),
         );
     }
 
     fn children(&mut self, item: TreeItem, out: &mut Vec<TreeItem>) {
         out.extend(
-            children_of(self.world, Entity::from_bits(item.0))
+            children_of(self.world, SceneId(item.0))
                 .into_iter()
-                .map(|e| TreeItem(e.to_bits())),
+                .map(|e| TreeItem(e.get())),
         );
     }
 
     fn has_children(&self, item: TreeItem) -> bool {
-        self.world
-            .get::<Children>(Entity::from_bits(item.0))
+        resolve(self.world, SceneId(item.0))
+            .ok()
+            .and_then(|e| self.world.get::<Children>(e))
             .is_some_and(|c| !c.is_empty())
     }
 
     fn label(&self, item: TreeItem) -> String {
-        entity_label(self.world, Entity::from_bits(item.0))
+        entity_label(self.world, SceneId(item.0))
     }
 }
 
@@ -577,12 +627,12 @@ impl DockNodes {
 pub fn hierarchy(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) -> (NodeId, f64) {
     // New parents start expanded.
     for row in hierarchy_rows(cx.world) {
-        let item = TreeItem(row.entity.to_bits());
+        let item = TreeItem(row.entity.get());
         if row.children > 0 && state.seen.insert(item) {
             state.tree.set_expanded(item, true);
         }
     }
-    state.tree.selected = cx.selection.primary().map(|e| TreeItem(e.to_bits()));
+    state.tree.selected = cx.selection.primary().map(|e| TreeItem(e.get()));
     let st = PanelStyles::of(im);
     match cx.drag {
         Some(DragHint {
@@ -617,7 +667,7 @@ pub fn hierarchy(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) 
     let r = im.tree_view(&mut state.tree, &mut model);
     if let Some(item) = r.selected {
         cx.requests.push(EditorRequest::Select {
-            entity: Entity::from_bits(item.0),
+            entity: SceneId(item.0),
             mode: cx.select_mode,
         });
     }
@@ -626,7 +676,7 @@ pub fn hierarchy(im: &mut Im<'_>, cx: &mut PanelCx<'_>, state: &mut PanelState) 
     }
     if let Some((item, at)) = r.context_menu {
         cx.requests.push(EditorRequest::Select {
-            entity: Entity::from_bits(item.0),
+            entity: SceneId(item.0),
             mode: SelectMode::Replace,
         });
         im.open_context_menu("hierarchy", at);
@@ -690,6 +740,9 @@ pub fn inspector(
         text(im, &s.tree_text_muted, "Nothing selected");
         return Vec::new();
     };
+    let Ok(handle) = resolve(cx.world, e) else {
+        return Vec::new();
+    };
     if state.entity != Some(e) {
         state.entity = Some(e);
         state.errors.clear();
@@ -697,7 +750,7 @@ pub fn inspector(
     }
     let more = cx.selection.len().saturating_sub(1);
     let edit = cx.can_edit();
-    let name = cx.world.get::<Name>(e).map(|n| n.as_str().to_owned());
+    let name = cx.world.get::<Name>(handle).map(|n| n.as_str().to_owned());
     im.row(|im| {
         match &name {
             Some(n) => {
@@ -727,11 +780,7 @@ pub fn inspector(
                 text(im, &s.tree_text, &entity_label(cx.world, e));
             }
         }
-        text(
-            im,
-            &s.tree_text_muted,
-            &format!("{}v{}", e.index(), e.generation()),
-        );
+        text(im, &s.tree_text_muted, &format!("{}", e.get()));
         if more > 0 {
             text(im, &s.badge, &format!("+{more} selected"));
         }
@@ -741,12 +790,12 @@ pub fn inspector(
             (
                 "add_component",
                 "Add component",
-                addable_components(cx.world, e),
+                addable_components(cx.world, handle),
             ),
             (
                 "remove_component",
                 "Remove component",
-                removable_components(cx.world, e),
+                removable_components(cx.world, handle),
             ),
         ] {
             let r = im.id(key).button(label);
@@ -782,7 +831,7 @@ pub fn inspector(
             });
         }
     });
-    let model = inspect_entity(cx.world, cx.registry, e, &state.errors);
+    let model = inspect_entity(cx.world, cx.registry, handle, &state.errors);
     let r = im.property_grid(&model.tree);
     for edit in &r.edits {
         let Some(w) = model.write_for(&edit.path, &edit.new) else {
@@ -916,7 +965,7 @@ pub fn stats(im: &mut Im<'_>, cx: &PanelCx<'_>) {
     });
 }
 
-/// The menu bar: File (new, open, save, save as), Edit (undo, redo, entities), View (grid, focus),
+/// The menu bar: File, Create (host templates), Edit (undo, redo, entities), View (grid, focus),
 /// Play, Gizmo. Returns the titles' and
 /// items' nodes by text.
 pub fn menu_bar(
@@ -945,12 +994,34 @@ pub fn menu_bar(
             if entry(im, "Open…", Some("Ctrl+O"), edit, &mut nodes) {
                 state.ask_path(true, cx.file.path.as_deref());
             }
+            if entry(im, "Import…", Some("Ctrl+I"), edit, &mut nodes) {
+                state.ask_import();
+            }
             im.menu_separator();
             if entry(im, "Save", Some("Ctrl+S"), edit, &mut nodes) {
                 state.ask_save(cx.file.path.as_deref(), cx.requests);
             }
             if entry(im, "Save As…", Some("Ctrl+Shift+S"), edit, &mut nodes) {
                 state.ask_path(false, cx.file.path.as_deref());
+            }
+        });
+        im.menu("Create", |im| {
+            if entry(im, "Empty entity", None, edit, &mut nodes) {
+                cx.requests
+                    .push(EditorRequest::CreateEntity { parent: None });
+            }
+            im.menu_separator();
+            for (name, scene) in &state.templates {
+                let r = im
+                    .id(("template", name.as_str()))
+                    .menu_item_with(name, None, edit);
+                nodes.push((name.clone(), r.node));
+                if r.clicked {
+                    cx.requests.push(EditorRequest::Instantiate {
+                        scene: scene.clone(),
+                        parent: None,
+                    });
+                }
             }
         });
         let mut item = |im: &mut Im<'_>,
@@ -1074,7 +1145,7 @@ pub fn menu_bar(
         });
         if let Some(bar) = im.parent() {
             let mut n = im.ui().tree().first_child(bar);
-            for name in ["File", "Edit", "View", "Play", "Gizmo"] {
+            for name in ["File", "Create", "Edit", "View", "Play", "Gizmo"] {
                 let Some(c) = n else { break };
                 nodes.push((name.to_owned(), c));
                 n = im.ui().tree().next_sibling(c);
@@ -1144,7 +1215,7 @@ pub fn toolbar(im: &mut Im<'_>, cx: &mut PanelCx<'_>) -> Vec<(&'static str, Node
     nodes
 }
 
-/// The dialog strip under the toolbar: a path to type for open / save as, or the warning about
+/// The dialog strip under the toolbar: a path to type for open / import / save as, or the warning about
 /// unsaved changes. Returns its fields' and buttons' nodes by name.
 pub fn dialog_strip(
     im: &mut Im<'_>,
@@ -1157,30 +1228,37 @@ pub fn dialog_strip(
     let mut next: Option<Dialog> = None;
     match &mut dialog {
         Dialog::None => {}
-        Dialog::Path { open, text: path } => {
+        Dialog::Path { mode, text: path } => {
             let bar = im.node();
             im.style(bar, &s.toolbar);
             im.children(bar, |im| {
                 text(
                     im,
                     &s.tree_text,
-                    if *open {
-                        "Open scene:"
-                    } else {
-                        "Save scene as:"
+                    match mode {
+                        PathMode::Open => "Open scene:",
+                        PathMode::SaveAs => "Save scene as:",
+                        PathMode::Import => "Import asset:",
                     },
                 );
                 let field = im.id("path").text_field(path);
                 nodes.push(("path", field.node));
-                let ok = im.id("ok").button(if *open { "Open" } else { "Save" });
+                let ok = im.id("ok").button(match mode {
+                    PathMode::Open => "Open",
+                    PathMode::SaveAs => "Save",
+                    PathMode::Import => "Import",
+                });
                 nodes.push(("ok", ok.node));
                 let cancel = im.id("cancel").button("Cancel");
                 nodes.push(("cancel", cancel.node));
                 let target = PathBuf::from(path.trim());
                 if ok.clicked && !path.trim().is_empty() {
-                    if *open && cx.file.dirty {
+                    if *mode == PathMode::Import {
+                        cx.requests.push(EditorRequest::Import(target));
+                        next = Some(Dialog::None);
+                    } else if *mode == PathMode::Open && cx.file.dirty {
                         next = Some(Dialog::Discard(Pending::Open(target)));
-                    } else if *open {
+                    } else if *mode == PathMode::Open {
                         cx.requests.push(EditorRequest::OpenScene {
                             path: target,
                             discard: false,
@@ -1398,13 +1476,16 @@ mod tests {
         set_parent(&mut w, a1, a).unwrap();
         set_parent(&mut w, a2, a).unwrap();
         set_parent(&mut w, a11, a1).unwrap();
+        pragma_editor_core::pragma_runtime::scene::assign_scene_ids(&mut w).unwrap();
+        let [a, a1, a11, a2, b, named_only] =
+            [a, a1, a11, a2, b, named_only].map(|e| *w.get::<SceneId>(e).unwrap());
         let rows = hierarchy_rows(&w);
         let got: Vec<_> = rows.iter().map(|r| (r.entity, r.depth)).collect();
         assert_eq!(
             got,
             [(a, 0), (a1, 1), (a11, 2), (a2, 1), (b, 0), (named_only, 0)]
         );
-        assert_eq!(rows[1].label, format!("Entity {}v0", a1.index()));
+        assert_eq!(rows[1].label, format!("Entity {}", a1.get()));
         assert_eq!(rows[0].children, 2);
     }
 

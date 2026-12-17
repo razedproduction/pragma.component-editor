@@ -22,13 +22,15 @@
 //! let mut world = World::new();
 //! TypeRegistry::update(&mut world, |r| r.register_component::<Transform>())?;
 //! let crate_box = world.spawn_bundle((Name::new("Crate"), Transform::IDENTITY))?;
+//! pragma_editor_core::pragma_runtime::scene::assign_scene_ids(&mut world)?;
+//! let id = *world.get::<pragma_editor_core::SceneId>(crate_box).ok_or("missing id")?;
 //! let mut selection = Selection::new();
 //! let mut history = CommandStack::default();
 //!
-//! selection.select(crate_box, SelectMode::Replace);
+//! selection.select(id, SelectMode::Replace);
 //! let mut cx = CommandCx::new(&mut world);
 //! let moved = vec3_value(Vec3::new(2.0, 0.0, 0.0));
-//! history.execute(Box::new(SetField::new(crate_box, TRANSFORM, "translation", moved)), &mut cx)?;
+//! history.execute(Box::new(SetField::new(id, TRANSFORM, "translation", moved)), &mut cx)?;
 //! history.undo(&mut cx)?;
 //! assert_eq!(world.get::<Transform>(crate_box), Some(&Transform::IDENTITY));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -53,8 +55,8 @@ mod viewport;
 pub use camera::{EditorCamera, FlyInput};
 pub use command::{CommandCx, CommandGroup, CommandStack, EditorCommand, SetField};
 pub use entity_ops::{
-    AddComponent, CreateEntity, DeleteEntities, DuplicateEntities, RemoveComponent, Reparent,
-    addable_components, default_value, removable_components,
+    AddComponent, CreateEntity, DeleteEntities, DuplicateEntities, Instantiate, RemoveComponent,
+    Reparent, addable_components, default_value, removable_components,
 };
 pub use error::EditorError;
 pub use gizmo::{Gizmo, GizmoAxis, GizmoDelta, GizmoFrame, GizmoMode, GizmoSpace, Snap};
@@ -64,7 +66,7 @@ pub use reflect::{
     NAME, TRANSFORM, describe, euler_degrees, from_euler_degrees, quat_value, read_field,
     value_quat, value_vec3, vec3_value, write_field,
 };
-pub use request::EditorRequest;
+pub use request::{EditorRequest, Import};
 pub use scene_file::{SceneDocument, new_scene, open_scene, save_scene};
 pub use selection::{SelectMode, Selection, SelectionChange};
 pub use session::{PlaySession, Replay};
@@ -78,3 +80,14 @@ pub use viewport::{
 pub use pragma_ecs;
 pub use pragma_math;
 pub use pragma_runtime;
+
+/// Persistent identity within the current scene.
+pub use pragma_runtime::scene::SceneId;
+
+/// Looks up the current ECS handle.
+///
+/// # Errors
+/// Returns an error if the scene no longer contains this id.
+pub fn resolve(world: &pragma_ecs::World, id: SceneId) -> Result<pragma_ecs::Entity, EditorError> {
+    pragma_runtime::scene::resolve_scene_id(world, id).ok_or(EditorError::MissingSceneId(id))
+}
