@@ -10,7 +10,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | Milestone | Version | Essence | Status |
 |---|---|---|---|
 | M0 | 0.0.1 | Foundation and design | ✅ |
-| M1 | 0.1.0 | The editor shell: model, commands and undo, panels, viewport contract, gizmos | 🚧 |
+| M1 | 0.1.0 | The editor shell: model, commands and undo, panels, viewport contract, gizmos | ✅ |
 | M2 | 0.2.0 | Editing and debugging: entities and components, reparenting, scenes, play mode, timeline | ✅ |
 
 ## M0 — Foundation and design
