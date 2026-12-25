@@ -13,7 +13,7 @@ convenient and clear to developers.
 |---|---|
 | Unity: the places of the panels, objects made of components, prefabs | changes made during play vanish without a word |
 | Unreal: material nodes with a live preview, fast search | waiting for shaders; hundreds of settings at once |
-| Godot: fast start, scripts edited inside the editor | — |
+| Godot: fast start, light on weak machines | — |
 
 Rules that follow: work that takes time runs in the background and the editor keeps answering; the main
 settings come first and the rest is found by search; files are text that can be compared in git; an error

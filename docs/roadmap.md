@@ -14,7 +14,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M2 | 0.2.0 | Editing and debugging: entities and components, reparenting, scenes, play mode, timeline | ✅ |
 | M3 | next | Prefabs: make, place, edit, override, apply to all, unlink | 📋 |
 | M4 | next | Assets and comfort: asset browser, material editor, light presets, inspector faults | 📋 |
-| M5 | next | Shader editor with nodes and hot reload | 📋 |
+| M5 | next | One graph editor for visual programming, animation and shaders, with hot reload | 📋 |
 | M6 | next | Scene tools: material brush, photo mode | 📋 |
 
 ## M0 — Foundation and design
@@ -168,10 +168,17 @@ renderer's current work comes first.
       angle from the renderer's light reference, also the glow of the fixture, and can be changed afterwards
 - [ ] After Stop, a list of the changes made during play: keep or drop each (proposal)
 
-**M5 — Shader editor with nodes**
+**M5 — Graph editor**
 
-- [ ] Nodes and wires on the graph editor shared with scripts and animation; needs a canvas in pragma.component-ui
-      and materials at run time in the renderer
+One panel serves every kind of graph (approved design of 2026-12-21): the same search, shortcuts, undo and
+debugging everywhere. The component that runs a graph owns its nodes and their meaning. C# itself is edited in external IDEs.
+
+- [ ] The shared panel: nodes, wires, groups, search, undo, errors on their nodes. Needs the graph model
+      in pragma.component-runtime and a canvas in pragma.component-ui; 60 FPS on 1000 nodes
+- [ ] Visual programming: gameplay graphs that compile to C#, with values on wires, breakpoints and time spent for each
+      node. Needs the scripting component
+- [ ] Animation: networks of pragma.component-animation (states, blends), with the active states shown live. Needs its M5
+- [ ] Shaders: graphs that generate Slang. Needs materials at run time in the renderer
 - [ ] Hot reload in the background; the old material stays visible until the new one is ready; an error leads to its node
 - [ ] Preview of a single node, search while adding nodes, custom Slang code as a node
 
