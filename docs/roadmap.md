@@ -14,8 +14,8 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M2 | 0.2.0 | Editing and debugging: entities and components, reparenting, scenes, play mode, timeline | ✅ |
 | M3 | next | Prefabs: make, place, edit, override, apply to all, unlink | 📋 |
 | M4 | next | Assets and comfort: asset browser, material editor, light presets, inspector faults | 📋 |
-| M5 | next | One graph editor for visual programming, animation and shaders, with hot reload | 📋 |
-| M6 | next | Scene tools: material brush, photo mode | 📋 |
+| M5 | next | One graph editor for visual programming, animation, shaders, sound and AI, with hot reload | 📋 |
+| M6 | next | Scene tools: keyframe timeline, material brush, photo mode | 📋 |
 
 ## M0 — Foundation and design
 
@@ -179,11 +179,18 @@ debugging everywhere. The component that runs a graph owns its nodes and their m
       node. Needs the scripting component
 - [ ] Animation: networks of pragma.component-animation (states, blends), with the active states shown live. Needs its M5
 - [ ] Shaders: graphs that generate Slang. Needs materials at run time in the renderer
+- [ ] Sound: sounds built from blocks (noise, filters, random pitch), heard while editing, and a mixer
+      panel with the volume of each bus. Needs the sound graphs (M6b) of pragma.component-audio, which leaves its tools to the editor
+- [ ] AI: behaviour trees and states, with the current decision of a character shown live, and the walkable areas
+      drawn in the scene. Needs pragma.component-ai, which has no design yet; its design settles the kinds of graph
 - [ ] Hot reload in the background; the old material stays visible until the new one is ready; an error leads to its node
 - [ ] Preview of a single node, search while adding nodes, custom Slang code as a node
 
 **M6 — Scene tools**
 
+- [ ] Keyframe timeline for doors, lifts and cutscenes: tracks for any reflected value of an object, for
+      cameras, sounds and events; keys with curves; recording of keys while an object is moved. An asset of its own, played
+      in the game too; which component plays it is open. Separate from the replay timeline of M2
 - [ ] Material brush: blends finished materials on objects of the scene (dirt, moss), also layers of
       terrain and density of grass. Not a texture painting program: artists keep theirs, the editor reloads their files
 - [ ] Photo mode: free camera, exposure, depth of field, pictures larger than the screen
