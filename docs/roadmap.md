@@ -13,6 +13,9 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M1 | 0.1.0 | The editor shell: model, commands and undo, panels, viewport contract, gizmos | ✅ |
 | M2 | 0.2.0 | Editing and debugging: entities and components, reparenting, scenes, play mode, timeline | ✅ |
 | M3 | next | Prefabs: make, place, edit, override, apply to all, unlink | 📋 |
+| M4 | next | Assets and comfort: asset browser, material editor, light presets, inspector faults | 📋 |
+| M5 | next | Shader editor with nodes and hot reload | 📋 |
+| M6 | next | Scene tools: material brush, photo mode | 📋 |
 
 ## M0 — Foundation and design
 
@@ -146,5 +149,34 @@ Requested by the owner on 2026-12-25 (DECISIONS #25). Needs prefab links in prag
 new color and size in the prefab then reach the other 49 copies whole, and that one copy in size only.
 Undo returns each step; save, open and play mode keep it all.
 
-The asset browser is not planned here yet. Until it exists, prefabs are made and placed through menus;
-with it, by dragging an object into the browser and back.
+Until the asset browser of M4 exists, prefabs are made and placed through menus; with it, by dragging an
+object into the browser and back.
+
+## Later milestones
+
+Decided by the owner on 2026-12-25 as subjects; order and details are proposals. The
+renderer's current work comes first.
+
+**M4 — Assets and comfort**
+
+- [ ] Known faults: overlapping rows in the inspector (Radius and Friction), Enter in the name field does
+      not rename, a color is three numbers without a picker
+- [ ] Asset browser: models, textures, materials, prefabs; drag into the scene
+- [ ] Material editor for the renderer's maps and parameters, with a live preview
+- [ ] Snapping to a grid in the interface, editing of several selected objects
+- [ ] Light presets: candle, bulb, street lamp, headlight, noon. They set intensity, color temperature and
+      angle from the renderer's light reference, also the glow of the fixture, and can be changed afterwards
+- [ ] After Stop, a list of the changes made during play: keep or drop each (proposal)
+
+**M5 — Shader editor with nodes**
+
+- [ ] Nodes and wires on the graph editor shared with scripts and animation; needs a canvas in pragma.component-ui
+      and materials at run time in the renderer
+- [ ] Hot reload in the background; the old material stays visible until the new one is ready; an error leads to its node
+- [ ] Preview of a single node, search while adding nodes, custom Slang code as a node
+
+**M6 — Scene tools**
+
+- [ ] Material brush: blends finished materials on objects of the scene (dirt, moss), also layers of
+      terrain and density of grass. Not a texture painting program: artists keep theirs, the editor reloads their files
+- [ ] Photo mode: free camera, exposure, depth of field, pictures larger than the screen

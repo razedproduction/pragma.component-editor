@@ -4,6 +4,23 @@ The editor is a library (DECISIONS #1): a model, panels and tools that pragma.en
 `pragma-editor` assembles with a window, the renderer and the other components. It is headless by
 construction: everything here runs and is tested without a GPU (DECISIONS #6).
 
+## Direction (DECISIONS #26)
+
+The best of Unity, Unreal and Godot, with their worst replaced by our own solutions, which have to be
+convenient and clear to developers.
+
+| Kept, because it is familiar and good | Replaced |
+|---|---|
+| Unity: the places of the panels, objects made of components, prefabs | changes made during play vanish without a word |
+| Unreal: material nodes with a live preview, fast search | waiting for shaders; hundreds of settings at once |
+| Godot: fast start, scripts edited inside the editor | — |
+
+Rules that follow: work that takes time runs in the background and the editor keeps answering; the main
+settings come first and the rest is found by search; files are text that can be compared in git; an error
+says what happened, where, and how to repair it. A feature is judged by an ordinary task ("place a
+lamp and set it up") done without reading documentation. The editor has to be comfortable on a weak GPU
+(GTX 650) with the low preset.
+
 ## Crates
 
 | Layer | Crate | Contents |
