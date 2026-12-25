@@ -4,6 +4,23 @@ The editor is a library (DECISIONS #1): a model, panels and tools that pragma.en
 `pragma-editor` assembles with a window, the renderer and the other components. It is headless by
 construction: everything here runs and is tested without a GPU (DECISIONS #6).
 
+## Direction (DECISIONS #26)
+
+The best of Unity, Unreal and Godot, with their worst replaced by our own solutions, which have to be
+convenient and clear to developers.
+
+| Kept, because it is familiar and good | Replaced |
+|---|---|
+| Unity: the places of the panels, objects made of components, prefabs | changes made during play vanish without a word |
+| Unreal: material nodes with a live preview, fast search | waiting for shaders; hundreds of settings at once |
+| Godot: fast start, light on weak machines | — |
+
+Rules that follow: work that takes time runs in the background and the editor keeps answering; the main
+settings come first and the rest is found by search; files are text that can be compared in git; an error
+says what happened, where, and how to repair it. A feature is judged by an ordinary task ("place a
+lamp and set it up") done without reading documentation. The editor has to be comfortable on a weak GPU
+(GTX 650) with the low preset.
+
 ## Crates
 
 | Layer | Crate | Contents |
@@ -140,6 +157,12 @@ Discard pending picks on document replacement.
 - **Scenes**: the whole world as the runtime's scene text; the document's clean point is the
   history's (`mark_clean`); New / Open need `discard: true` with unsaved changes (the File menu
   asks first).
+- **Prefabs** (planned, M3, DECISIONS #25). A scene is a level, a prefab is a reusable object. The
+  runtime owns the link between a copy and its prefab, the copy's own values and the update of
+  copies (runtime M4b); the editor owns commands, marks and the choice of what is edited. `SetField` on a
+  copy makes the value its own. Reset, apply and unlink are commands; applying to a prefab
+  captures what undo needs for the prefab and its copies as one step. An opened prefab is a
+  document of its own with its own clean point. Reading and writing prefab files stays with the host.
 - **Play**: Play (or Step) from editing takes a `Snapshot` and starts a `Recorder`; the history is
   frozen until Stop restores the snapshot. Selection and history retain their scene ids.
 - **Timeline**: after Stop the `Replay` holds the recording and a snapshot of the restored world;

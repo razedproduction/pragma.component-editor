@@ -12,6 +12,10 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M0 | 0.0.1 | Foundation and design | ✅ |
 | M1 | 0.1.0 | The editor shell: model, commands and undo, panels, viewport contract, gizmos | ✅ |
 | M2 | 0.2.0 | Editing and debugging: entities and components, reparenting, scenes, play mode, timeline | ✅ |
+| M3 | next | Prefabs: make, place, edit, override, apply to all, unlink | 📋 |
+| M4 | next | Assets and comfort: asset browser, material editor, light presets, inspector faults | 📋 |
+| M5 | next | One graph editor for visual programming, animation, shaders, sound and AI, with hot reload | 📋 |
+| M6 | next | Scene tools: keyframe timeline, material brush, photo mode | 📋 |
 
 ## M0 — Foundation and design
 
@@ -121,3 +125,72 @@ runtime pin `077aec1` lacks the required API and cannot build this branch on its
   Open integration question for step 3: how should the host handle completion if the
   user switched documents while conversion was running?
 - Release editor_demo passed twice, including the final Marker template build on 2026-12-17. Each run completed 860 frames with zero warnings or errors.
+
+## M3 — Prefabs
+
+Requested by the owner on 2026-12-25 (DECISIONS #25). Needs prefab links in pragma.component-runtime
+(its M4b); nothing here works around their absence.
+
+- [ ] Make a prefab from the selected object; the object becomes its first copy
+- [ ] Place copies in the scene; prefabs can contain prefabs
+- [ ] Copies are marked in the hierarchy, with the name of their prefab
+- [ ] An edit in the scene changes only this copy. The inspector marks the copy's own values and
+      shows where every other value comes from
+- [ ] Reset one value or the whole copy to the prefab
+- [ ] Apply one value or the whole copy to the prefab. The button says how many copies change:
+      "Apply to all (50)"
+- [ ] Open a prefab by itself, with a clear sign that all copies are being edited, and return to the scene
+- [ ] Unlink a copy: it becomes ordinary objects
+- [ ] Every operation is one undo step, also those that change all copies
+- [ ] A missing prefab is shown on its copies with the name of the lost file and a way to pick another
+- [ ] Sessions in `editor_demo` and tests for each operation, with undo and redo
+
+**Done when:** a lamp is made into a prefab and placed 50 times, and one copy gets its own color. A
+new color and size in the prefab then reach the other 49 copies whole, and that one copy in size only.
+Undo returns each step; save, open and play mode keep it all.
+
+Until the asset browser of M4 exists, prefabs are made and placed through menus; with it, by dragging an
+object into the browser and back.
+
+## Later milestones
+
+Decided by the owner on 2026-12-25 as subjects; order and details are proposals. The
+renderer's current work comes first.
+
+**M4 — Assets and comfort**
+
+- [ ] Known faults: overlapping rows in the inspector (Radius and Friction), Enter in the name field does
+      not rename, a color is three numbers without a picker
+- [ ] Asset browser: models, textures, materials, prefabs; drag into the scene
+- [ ] Material editor for the renderer's maps and parameters, with a live preview
+- [ ] Snapping to a grid in the interface, editing of several selected objects
+- [ ] Light presets: candle, bulb, street lamp, headlight, noon. They set intensity, color temperature and
+      angle from the renderer's light reference, also the glow of the fixture, and can be changed afterwards
+- [ ] After Stop, a list of the changes made during play: keep or drop each (proposal)
+
+**M5 — Graph editor**
+
+One panel serves every kind of graph (approved design of 2026-12-21): the same search, shortcuts, undo and
+debugging everywhere. The component that runs a graph owns its nodes and their meaning. C# itself is edited in external IDEs.
+
+- [ ] The shared panel: nodes, wires, groups, search, undo, errors on their nodes. Needs the graph model
+      in pragma.component-runtime and a canvas in pragma.component-ui; 60 FPS on 1000 nodes
+- [ ] Visual programming: gameplay graphs that compile to C#, with values on wires, breakpoints and time spent for each
+      node. Needs the scripting component
+- [ ] Animation: networks of pragma.component-animation (states, blends), with the active states shown live. Needs its M5
+- [ ] Shaders: graphs that generate Slang. Needs materials at run time in the renderer
+- [ ] Sound: sounds built from blocks (noise, filters, random pitch), heard while editing, and a mixer
+      panel with the volume of each bus. Needs the sound graphs (M6b) of pragma.component-audio, which leaves its tools to the editor
+- [ ] AI: behaviour trees and states, with the current decision of a character shown live, and the walkable areas
+      drawn in the scene. Needs pragma.component-ai, which has no design yet; its design settles the kinds of graph
+- [ ] Hot reload in the background; the old material stays visible until the new one is ready; an error leads to its node
+- [ ] Preview of a single node, search while adding nodes, custom Slang code as a node
+
+**M6 — Scene tools**
+
+- [ ] Keyframe timeline for doors, lifts and cutscenes: tracks for any reflected value of an object, for
+      cameras, sounds and events; keys with curves; recording of keys while an object is moved. An asset of its own, played
+      in the game too; which component plays it is open. Separate from the replay timeline of M2
+- [ ] Material brush: blends finished materials on objects of the scene (dirt, moss), also layers of
+      terrain and density of grass. Not a texture painting program: artists keep theirs, the editor reloads their files
+- [ ] Photo mode: free camera, exposure, depth of field, pictures larger than the screen
