@@ -13,8 +13,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Changed
 
-- Pin `pragma_ui` to the merge of ui PR #10 (`5af9723`), whose renderer bridge draws through
-  native Vulkan. The API of the editor does not change (DECISIONS #23).
+- Pin `pragma_ui` to the merge of ui PR #11 (`a8fb421`), whose renderer bridge uses the Vulkan-only
+  renderer and `pragma_rhi` 2.0.0. The API of the editor does not change (DECISIONS #24). The lock
+  file takes `pragma_ecs` 1.1.1, which is faster on worlds with many tables.
 - Pin runtime and its reflection crate to runtime PR #8 (`1b720d1`).
 
 - Breaking change for E4. Selection, requests, commands, tree rows, picks and overlay selection
