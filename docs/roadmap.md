@@ -12,6 +12,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M0 | 0.0.1 | Foundation and design | ✅ |
 | M1 | 0.1.0 | The editor shell: model, commands and undo, panels, viewport contract, gizmos | ✅ |
 | M2 | 0.2.0 | Editing and debugging: entities and components, reparenting, scenes, play mode, timeline | ✅ |
+| M3 | next | Prefabs: make, place, edit, override, apply to all, unlink | 📋 |
 
 ## M0 — Foundation and design
 
@@ -121,3 +122,29 @@ runtime pin `077aec1` lacks the required API and cannot build this branch on its
   Open integration question for step 3: how should the host handle completion if the
   user switched documents while conversion was running?
 - Release editor_demo passed twice, including the final Marker template build on 2026-12-17. Each run completed 860 frames with zero warnings or errors.
+
+## M3 — Prefabs
+
+Requested by the owner on 2026-12-25 (DECISIONS #25). Needs prefab links in pragma.component-runtime
+(its M4b); nothing here works around their absence.
+
+- [ ] Make a prefab from the selected object; the object becomes its first copy
+- [ ] Place copies in the scene; prefabs can contain prefabs
+- [ ] Copies are marked in the hierarchy, with the name of their prefab
+- [ ] An edit in the scene changes only this copy. The inspector marks the copy's own values and
+      shows where every other value comes from
+- [ ] Reset one value or the whole copy to the prefab
+- [ ] Apply one value or the whole copy to the prefab. The button says how many copies change:
+      "Apply to all (50)"
+- [ ] Open a prefab by itself, with a clear sign that all copies are being edited, and return to the scene
+- [ ] Unlink a copy: it becomes ordinary objects
+- [ ] Every operation is one undo step, also those that change all copies
+- [ ] A missing prefab is shown on its copies with the name of the lost file and a way to pick another
+- [ ] Sessions in `editor_demo` and tests for each operation, with undo and redo
+
+**Done when:** a lamp is made into a prefab and placed 50 times, and one copy gets its own color. A
+new color and size in the prefab then reach the other 49 copies whole, and that one copy in size only.
+Undo returns each step; save, open and play mode keep it all.
+
+The asset browser is not planned here yet. Until it exists, prefabs are made and placed through menus;
+with it, by dragging an object into the browser and back.

@@ -140,6 +140,12 @@ Discard pending picks on document replacement.
 - **Scenes**: the whole world as the runtime's scene text; the document's clean point is the
   history's (`mark_clean`); New / Open need `discard: true` with unsaved changes (the File menu
   asks first).
+- **Prefabs** (planned, M3, DECISIONS #25). A scene is a level, a prefab is a reusable object. The
+  runtime owns the link between a copy and its prefab, the copy's own values and the update of
+  copies (runtime M4b); the editor owns commands, marks and the choice of what is edited. `SetField` on a
+  copy makes the value its own. Reset, apply and unlink are commands; applying to a prefab
+  captures what undo needs for the prefab and its copies as one step. An opened prefab is a
+  document of its own with its own clean point. Reading and writing prefab files stays with the host.
 - **Play**: Play (or Step) from editing takes a `Snapshot` and starts a `Recorder`; the history is
   frozen until Stop restores the snapshot. Selection and history retain their scene ids.
 - **Timeline**: after Stop the `Replay` holds the recording and a snapshot of the restored world;
