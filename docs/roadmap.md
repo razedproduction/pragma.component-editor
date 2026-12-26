@@ -167,6 +167,9 @@ renderer's current work comes first.
 - [ ] Snapping to a grid in the interface, editing of several selected objects
 - [ ] Light presets: candle, bulb, street lamp, headlight, noon. They set intensity, color temperature and
       angle from the renderer's light reference, also the glow of the fixture, and can be changed afterwards
+- [ ] Reflection probes placed by themselves (owner, 2026-12-26): the editor proposes a box for each room from the
+      geometry of the scene, shows them, and the developer keeps, moves or removes each; a warning where metal or glass
+      has no probe. One undo step. Needs the probes of the renderer's M5
 - [ ] After Stop, a list of the changes made during play: keep or drop each (proposal)
 
 **M5 — Graph editor**
