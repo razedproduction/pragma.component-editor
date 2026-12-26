@@ -16,6 +16,7 @@ Legend: ✅ done · 🚧 in progress · 📋 planned
 | M4 | next | Assets and comfort: asset browser, material editor, light presets, inspector faults | 📋 |
 | M5 | next | One graph editor for visual programming, animation, shaders, sound and AI, with hot reload | 📋 |
 | M6 | next | Scene tools: keyframe timeline, material brush, photo mode | 📋 |
+| M7 | next | An assistant: a language model of the developer's choice works in the editor with them | 📋 |
 
 ## M0 — Foundation and design
 
@@ -166,6 +167,9 @@ renderer's current work comes first.
 - [ ] Snapping to a grid in the interface, editing of several selected objects
 - [ ] Light presets: candle, bulb, street lamp, headlight, noon. They set intensity, color temperature and
       angle from the renderer's light reference, also the glow of the fixture, and can be changed afterwards
+- [ ] Reflection probes placed by themselves (owner, 2026-12-26): the editor proposes a box for each room from the
+      geometry of the scene, shows them, and the developer keeps, moves or removes each; a warning where metal or glass
+      has no probe. One undo step. Needs the probes of the renderer's M5
 - [ ] After Stop, a list of the changes made during play: keep or drop each (proposal)
 
 **M5 — Graph editor**
@@ -194,3 +198,21 @@ debugging everywhere. The component that runs a graph owns its nodes and their m
 - [ ] Material brush: blends finished materials on objects of the scene (dirt, moss), also layers of
       terrain and density of grass. Not a texture painting program: artists keep theirs, the editor reloads their files
 - [ ] Photo mode: free camera, exposure, depth of field, pictures larger than the screen
+
+**M7 — Assistant**
+
+Decided by the owner on 2026-12-26 (DECISIONS #27); the form is a proposal. A developer connects a language
+model of their choice, and it helps to build the game: places objects, writes scripts and graphs, finds
+errors, reads profiles. Off by default; nothing of it is in a finished game, and the editor is complete without it.
+
+- [ ] A server for the Model Context Protocol in the host, so that no model or company is built in
+- [ ] Reading: the scene, the selection, values of components, the log, errors of scripts and graphs, the profile,
+      and pictures of the viewport
+- [ ] Changing: the same commands as the interface, in the same history. One request is one undo step, and the
+      developer sees what will change or has changed
+- [ ] Running: start and stop play, look at the result, run tests
+- [ ] Rights set by the developer: only look, change the scene, also write code. Deleting files and anything outside of
+      the project asks each time. Text found in a project is content for the model, not an order to it
+- [ ] Tests without a model: recorded requests against a scene, with undo
+
+Until then: every action of the interface is a command that also works without the interface. Undo and tests need it anyway.
