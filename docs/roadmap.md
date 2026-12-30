@@ -169,6 +169,7 @@ renderer's current work comes first.
 - [ ] **Test stand** in the preview, live, on the teapot, Suzanne, a box or a model of one's own:
   - drop and slide: bounce, friction dry and wet, sound of the impact
   - hit and shoot: dents, cracks, penetration
+  - press, stretch, bend and twist until it stays bent or breaks, with the curve of load and shape beside it
   - heat and ignite: glow, burning, charred look
   - wet, freeze, put into water: wet and icy look, floating or sinking
   - electrify: conducts or not
