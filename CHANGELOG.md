@@ -6,6 +6,9 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioni
 
 ### Added
 
+- Design: compartments of physics in the viewport (DECISIONS #30).
+- Design: characters from GLB and VRM files, with a window for the skeleton (DECISIONS #31).
+- Design: one material editor for look and physics with a live test stand (DECISIONS #29).
 - File → Import… (Ctrl+I) emits a host event. Create accepts named scene templates.
   Instantiate inserts a hierarchy with fresh ids in one undo step.
 - Breaking dialog migration: replace `Dialog::Path { open, text }` with

@@ -164,6 +164,22 @@ renderer's current work comes first.
       not rename, a color is three numbers without a picker
 - [ ] Asset browser: models, textures, materials, prefabs; drag into the scene
 - [ ] Material editor for the renderer's maps and parameters, with a live preview
+- [ ] Physical sections of a material in the same window (DECISIONS #29), a tab for each; mechanics first, the others when their
+      solvers exist. Presets, a copy to change, two materials side by side, undo as everywhere
+- [ ] **Test stand** in the preview, live, on the teapot, Suzanne, a box or a model of one's own:
+  - drop and slide: bounce, friction dry and wet, sound of the impact
+  - hit and shoot: dents, cracks, penetration
+  - press, stretch, bend and twist until it stays bent or breaks, with the curve of load and shape beside it
+  - heat and ignite: glow, burning, charred look
+  - wet, freeze, put into water: wet and icy look, floating or sinking
+  - electrify: conducts or not
+- [ ] The stand has a world of its own, starts again with one key, and costs nothing when closed. Tabs and tests from plugins
+- [ ] **A character by dropping a file** (owner, 2026-12-30, DECISIONS #31): a `.glb` or `.vrm` dropped into the browser becomes
+      a prefab with its mesh, materials, skeleton, face and clips. What the file asks for and we do not support is listed,
+      with the names of the materials or bones; permissions written in a VRM file are shown
+- [ ] Skeleton window: a figure with the bones that were found, doubtful and missing ones marked, change by hand, own profiles
+      for animals and creatures; a test clip on the character and the first physical body over it. Needs the profiles of
+      pragma.component-animation (its DECISIONS #26)
 - [ ] Snapping to a grid in the interface, editing of several selected objects
 - [ ] Light presets: candle, bulb, street lamp, headlight, noon. They set intensity, color temperature and
       angle from the renderer's light reference, also the glow of the fixture, and can be changed afterwards
@@ -202,6 +218,8 @@ debugging everywhere. The component that runs a graph owns its nodes and their m
 - [ ] Keyframe timeline for doors, lifts and cutscenes: tracks for any reflected value of an object, for
       cameras, sounds and events; keys with curves; recording of keys while an object is moved. An asset of its own, played
       in the game too; which component plays it is open. Separate from the replay timeline of M2
+- [ ] Compartments (DECISIONS #30), only where the project uses that solver: found by one command, corrected by hand, leaks shown, pressure
+      and water level while running
 - [ ] Material brush: blends finished materials on objects of the scene (dirt, moss), also layers of
       terrain and density of grass. Not a texture painting program: artists keep theirs, the editor reloads their files
 - [ ] Photo mode: free camera, exposure, depth of field, pictures larger than the screen
