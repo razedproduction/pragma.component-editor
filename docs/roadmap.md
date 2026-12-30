@@ -164,6 +164,15 @@ renderer's current work comes first.
       not rename, a color is three numbers without a picker
 - [ ] Asset browser: models, textures, materials, prefabs; drag into the scene
 - [ ] Material editor for the renderer's maps and parameters, with a live preview
+- [ ] Physical sections of a material in the same window (DECISIONS #29), a tab for each; mechanics first, the others when their
+      solvers exist. Presets, a copy to change, two materials side by side, undo as everywhere
+- [ ] **Test stand** in the preview, live, on the teapot, Suzanne, a box or a model of one's own:
+  - drop and slide: bounce, friction dry and wet, sound of the impact
+  - hit and shoot: dents, cracks, penetration
+  - heat and ignite: glow, burning, charred look
+  - wet, freeze, put into water: wet and icy look, floating or sinking
+  - electrify: conducts or not
+- [ ] The stand has a world of its own, starts again with one key, and costs nothing when closed. Tabs and tests from plugins
 - [ ] Snapping to a grid in the interface, editing of several selected objects
 - [ ] Light presets: candle, bulb, street lamp, headlight, noon. They set intensity, color temperature and
       angle from the renderer's light reference, also the glow of the fixture, and can be changed afterwards
