@@ -211,6 +211,8 @@ debugging everywhere. The component that runs a graph owns its nodes and their m
 - [ ] Keyframe timeline for doors, lifts and cutscenes: tracks for any reflected value of an object, for
       cameras, sounds and events; keys with curves; recording of keys while an object is moved. An asset of its own, played
       in the game too; which component plays it is open. Separate from the replay timeline of M2
+- [ ] Compartments (DECISIONS #30), only where the project uses that solver: found by one command, corrected by hand, leaks shown, pressure
+      and water level while running
 - [ ] Material brush: blends finished materials on objects of the scene (dirt, moss), also layers of
       terrain and density of grass. Not a texture painting program: artists keep theirs, the editor reloads their files
 - [ ] Photo mode: free camera, exposure, depth of field, pictures larger than the screen
