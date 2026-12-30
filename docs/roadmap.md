@@ -174,6 +174,12 @@ renderer's current work comes first.
   - wet, freeze, put into water: wet and icy look, floating or sinking
   - electrify: conducts or not
 - [ ] The stand has a world of its own, starts again with one key, and costs nothing when closed. Tabs and tests from plugins
+- [ ] **A character by dropping a file** (owner, 2026-12-30, DECISIONS #31): a `.glb` or `.vrm` dropped into the browser becomes
+      a prefab with its mesh, materials, skeleton, face and clips. What the file asks for and we do not support is listed,
+      with the names of the materials or bones; permissions written in a VRM file are shown
+- [ ] Skeleton window: a figure with the bones that were found, doubtful and missing ones marked, change by hand, own profiles
+      for animals and creatures; a test clip on the character and the first physical body over it. Needs the profiles of
+      pragma.component-animation (its DECISIONS #26)
 - [ ] Snapping to a grid in the interface, editing of several selected objects
 - [ ] Light presets: candle, bulb, street lamp, headlight, noon. They set intensity, color temperature and
       angle from the renderer's light reference, also the glow of the fixture, and can be changed afterwards
