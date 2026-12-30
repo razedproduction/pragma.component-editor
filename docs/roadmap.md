@@ -170,6 +170,13 @@ renderer's current work comes first.
 - [ ] Reflection probes placed by themselves (owner, 2026-12-26): the editor proposes a box for each room from the
       geometry of the scene, shows them, and the developer keeps, moves or removes each; a warning where metal or glass
       has no probe. One undo step. Needs the probes of the renderer's M5
+- [ ] One window for the quality of the picture (owner, 2026-12-30, DECISIONS #28): the levels of the project, the four of the
+      renderer and any of its own, a level for each platform, and a search over all settings. Beside each value: where it
+      comes from, with one action to go back to that. No costs beside the values: what each setting does and costs is
+      described in the book of the engine, which is made when the engine goes gold. A change is seen in the viewport at
+      once. Needs named levels that can be saved, from the renderer and the engine
+- [ ] The look of the picture (exposure, bloom, colors, fog) is set apart from quality, by zones in the scene that blend into
+      each other (owner, 2026-12-30). Needs the zones in the engine
 - [ ] After Stop, a list of the changes made during play: keep or drop each (proposal)
 
 **M5 — Graph editor**
